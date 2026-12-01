@@ -1,0 +1,308 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Two-step CIP-0112 transfer instruction holding locked sender inputs.
+module Circle.Stablecoin.Transfer.Instruction where
+
+import DA.Action (void)
+import DA.Assert (assertWithinDeadline)
+import DA.Foldable (mapA_)
+import DA.List (unique)
+import DA.Map qualified as Map
+import DA.Optional (fromOptional, isSome)
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Instrument.MovementEvents
+import Circle.Stablecoin.State
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (ExtraArgs, Metadata)
+import Splice.Api.Token.TransferInstructionV1 qualified as TransferInstructionV1
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (
+    checkActors,
+    downcast,
+    isBasicAccount,
+    isValidTransferV2,
+    regularAccountOwner,
+    transferAcceptanceTxHistoryV1ToMeta,
+    transferInstructionV1_acceptDefaultImplUsingV2,
+    transferInstructionV1_rejectDefaultImplUsingV2,
+    transferInstructionV1_updateDefaultImplUsingV2,
+    transferInstructionV1_withdrawDefaultImplUsingV2,
+  )
+
+-- | Required-authority conjunctions for each transfer-instruction action.
+transferAvailableActions :
+  TransferInstructionV2.Transfer ->
+  Map.Map TransferInstructionV2.TransferInstructionAction [[Party]]
+transferAvailableActions transfer = Map.fromList
+  [ (TransferInstructionV2.TIA_Accept,
+      [[regularAccountOwner transfer.receiver]])
+  , (TransferInstructionV2.TIA_Reject,
+      [[regularAccountOwner transfer.receiver]])
+  , (TransferInstructionV2.TIA_Withdraw,
+      [[regularAccountOwner transfer.sender]])
+  ]
+
+-- | The `availableActions` entry for one action. Empty when the action is
+-- absent, which `checkActors` rejects.
+transferActionAuthorizers :
+  TransferInstructionV2.Transfer ->
+  TransferInstructionV2.TransferInstructionAction ->
+  [[Party]]
+transferActionAuthorizers transfer action =
+  fromOptional [] (Map.lookup action (transferAvailableActions transfer))
+
+-- | Pending two-step transfer. Currently:
+--
+--   * Basic accounts only on the sender and receiver.
+--   * Exactly one instruction is created per `TransferFactory_Transfer`
+--     call. The receiver's single Accept promotes it to holdings movement.
+--
+-- Signatory is the sender's account owner and the admin. Observer is the
+-- receiver's account owner. `transferAvailableActions` may only name
+-- parties from that set: the guards derive from it, the stakeholders do
+-- not, so a party added there without a matching stakeholder would pass
+-- `checkActors` and still not see the contract.
+template CircleStablecoinTransferInstruction
+  with
+    instrumentId : HoldingV2.InstrumentId
+    transfer : TransferInstructionV2.Transfer
+    inputHoldingCids : [ContractId CircleStablecoinHolding]
+    meta : Metadata
+  where
+    signatory regularAccountOwner transfer.sender, instrumentId.admin
+
+    observer regularAccountOwner transfer.receiver
+
+    ensure
+      isValidTransferV2 transfer &&
+      transfer.instrumentId == instrumentId &&
+      isBasicAccount transfer.sender &&
+      isBasicAccount transfer.receiver &&
+      unique inputHoldingCids &&
+      transfer.inputHoldingCids ==
+        map (toInterfaceContractId @HoldingV2.Holding) inputHoldingCids
+
+    interface instance TransferInstructionV2.TransferInstruction for CircleStablecoinTransferInstruction where
+      view = TransferInstructionV2.TransferInstructionView with
+        -- Instructions are never chained; progressive accumulation is not
+        -- supported.
+        originalInstructionCid = None
+        transfer
+        expiresAt = Some transfer.executeBefore
+        availableActions = transferAvailableActions transfer
+        meta
+
+      transferInstruction_acceptImpl self arg =
+        acceptBody
+          (archive (fromInterfaceContractId @CircleStablecoinTransferInstruction self))
+          this arg
+
+      transferInstruction_rejectImpl self arg =
+        rejectImpl
+          (archive (fromInterfaceContractId @CircleStablecoinTransferInstruction self))
+          this arg
+
+      transferInstruction_withdrawImpl self arg =
+        withdrawImpl
+          (archive (fromInterfaceContractId @CircleStablecoinTransferInstruction self))
+          this arg
+
+      transferInstruction_acceptExtraObservers _arg = observer this
+      transferInstruction_rejectExtraObservers _arg = observer this
+      transferInstruction_withdrawExtraObservers _arg = observer this
+
+    -- | v1 interface facet. Delegates to Splice's `...DefaultImplUsingV2`
+    -- helpers, which upcast the v1 request to v2, call our v2 impls with
+    -- `pure ()` for archiveSelf (v1's consuming choice archives), then
+    -- downcast the v2 result to v1 shape (preserving `meta` end-to-end).
+    interface instance TransferInstructionV1.TransferInstruction for CircleStablecoinTransferInstruction where
+      view = downcast
+        (view (toInterface @TransferInstructionV2.TransferInstruction this))
+
+      transferInstruction_acceptImpl =
+        transferInstructionV1_acceptDefaultImplUsingV2
+          (toInterface @TransferInstructionV2.TransferInstruction this)
+          (\_selfV2 argV2 -> acceptBody (pure ()) this argV2)
+
+      transferInstruction_rejectImpl =
+        transferInstructionV1_rejectDefaultImplUsingV2
+          (toInterface @TransferInstructionV2.TransferInstruction this)
+          (\_selfV2 argV2 -> rejectImpl (pure ()) this argV2)
+
+      transferInstruction_withdrawImpl =
+        transferInstructionV1_withdrawDefaultImplUsingV2
+          (toInterface @TransferInstructionV2.TransferInstruction this)
+          (\_selfV2 argV2 -> withdrawImpl (pure ()) this argV2)
+
+      transferInstruction_updateImpl =
+        -- Our v2 lifecycle uses Reject / Withdraw only; the v1-specific
+        -- Update path has no analogue in our flow.
+        transferInstructionV1_updateDefaultImplUsingV2
+
+-- | v2 Reject impl. Version-agnostic body wrapped so v1 (via Splice helper,
+-- `archiveSelf = pure ()`) and v2 (own `archive`) share validation + unlock.
+rejectImpl :
+  Update () ->
+  CircleStablecoinTransferInstruction ->
+  TransferInstructionV2.TransferInstruction_Reject ->
+  Update TransferInstructionV2.TransferInstructionResult
+rejectImpl archiveSelf this arg = do
+  checkActors arg.actors
+    (transferActionAuthorizers this.transfer TransferInstructionV2.TIA_Reject)
+  unlockAndFail archiveSelf this arg.extraArgs
+    (transferRejectReason this.transfer.receiver)
+
+-- | v2 Withdraw impl. Same shape as `rejectImpl`.
+withdrawImpl :
+  Update () ->
+  CircleStablecoinTransferInstruction ->
+  TransferInstructionV2.TransferInstruction_Withdraw ->
+  Update TransferInstructionV2.TransferInstructionResult
+withdrawImpl archiveSelf this arg = do
+  checkActors arg.actors
+    (transferActionAuthorizers this.transfer TransferInstructionV2.TIA_Withdraw)
+  unlockAndFail archiveSelf this arg.extraArgs
+    (transferWithdrawReason this.transfer.receiver)
+
+-- | Accept body: gate on `availableActions[TIA_Accept]`, then promote.
+-- `archiveSelf` is `pure ()` for v1 (consuming choice archives) or a real
+-- `archive` for v2 (nonconsuming).
+acceptBody :
+  Update () ->
+  CircleStablecoinTransferInstruction ->
+  TransferInstructionV2.TransferInstruction_Accept ->
+  Update TransferInstructionV2.TransferInstructionResult
+acceptBody archiveSelf this arg = do
+  checkActors arg.actors
+    (transferActionAuthorizers this.transfer TransferInstructionV2.TIA_Accept)
+  acceptInstruction archiveSelf this arg
+
+-- | Settle locked inputs: validate, archive inputs, create receiver
+-- holding + optional sender change, emit the transfer event, then invoke
+-- `archiveSelf` (real archive for v2 nonconsuming, `pure ()` for v1
+-- consuming). Result meta is the tx-history tags over `transfer.meta`
+-- over the caller's `extraArgs.meta`, in that precedence; both facets
+-- read it from here.
+acceptInstruction :
+  Update () ->
+  CircleStablecoinTransferInstruction ->
+  TransferInstructionV2.TransferInstruction_Accept ->
+  Update TransferInstructionV2.TransferInstructionResult
+acceptInstruction archiveSelf this arg = do
+  let sender = regularAccountOwner this.transfer.sender
+      receiver = regularAccountOwner this.transfer.receiver
+
+  assertWithinDeadline "transfer.executeBefore" this.transfer.executeBefore
+  (_, state) <- fetchByKey @CircleStablecoinState this.instrumentId
+  assertMsg "instrument is paused" (not state.paused)
+  void $ exerciseByKey @CircleStablecoinBlocklist this.instrumentId
+    CircleStablecoinBlocklist_AssertNotBlocklisted with
+      actor = this.instrumentId.admin
+      targets = [sender, receiver]
+
+  inputHoldings <- mapA fetch this.inputHoldingCids
+  assertMsg "transfer input holdings must belong to the sender"
+    (all (\holding -> holding.account == this.transfer.sender) inputHoldings)
+  assertMsg "transfer input holdings are for a different instrument"
+    (all (\holding -> holding.instrumentId == this.instrumentId) inputHoldings)
+  assertMsg "transfer input holdings must be locked"
+    (all (\holding -> isSome holding.lock) inputHoldings)
+  let totalBalance = sum (map (.amount) inputHoldings)
+  assertMsg "insufficient input holdings for transfer"
+    (totalBalance >= this.transfer.amount)
+
+  mapA_ archive this.inputHoldingCids
+  receiverHoldingCid <- create CircleStablecoinHolding with
+    instrumentId = this.instrumentId
+    account = this.transfer.receiver
+    amount = this.transfer.amount
+    lock = None
+  changeCids <- if totalBalance > this.transfer.amount then do
+    changeCid <- create CircleStablecoinHolding with
+      instrumentId = this.instrumentId
+      account = this.transfer.sender
+      amount = totalBalance - this.transfer.amount
+      lock = None
+    pure [changeCid]
+  else pure []
+
+  let senderChangeCids =
+        map (toInterfaceContractId @HoldingV2.Holding) changeCids
+      receiverHoldingCids =
+        [toInterfaceContractId @HoldingV2.Holding receiverHoldingCid]
+  movementEmitter <- fetchMovementEmitter this.instrumentId
+  logTransfer
+    movementEmitter
+    this.transfer
+    senderChangeCids
+    receiverHoldingCids
+
+  archiveSelf
+  pure TransferInstructionV2.TransferInstructionResult with
+    output = TransferInstructionV2.TransferInstructionResult_Completed with
+      receiverHoldingCids
+    senderChangeCids
+    meta = transferAcceptanceTxHistoryV1ToMeta this.transfer arg.extraArgs.meta
+
+-- | Unlock locked inputs, emit the holdings-change under `reason`, invoke
+-- `archiveSelf`, and shape the v2 Failed result. The caller supplies the
+-- reason because reject and withdraw describe themselves differently.
+-- `meta` is taken from `extraArgs.meta`.
+unlockAndFail :
+  Update () ->
+  CircleStablecoinTransferInstruction ->
+  ExtraArgs ->
+  Text ->
+  Update TransferInstructionV2.TransferInstructionResult
+unlockAndFail archiveSelf this extraArgs reason = do
+  (_, state) <- fetchByKey @CircleStablecoinState this.instrumentId
+  assertMsg "instrument is paused" (not state.paused)
+  unlockedCids <-
+    mapA (unlockInputHolding this.instrumentId this.transfer.sender) this.inputHoldingCids
+  let senderChangeCids =
+        map (toInterfaceContractId @HoldingV2.Holding) unlockedCids
+  movementEmitter <- fetchMovementEmitter this.instrumentId
+  logMergeSplit
+    movementEmitter
+    this.transfer.sender
+    (map (toInterfaceContractId @HoldingV2.Holding) this.inputHoldingCids)
+    reason
+    senderChangeCids
+  archiveSelf
+  pure TransferInstructionV2.TransferInstructionResult with
+    output = TransferInstructionV2.TransferInstructionResult_Failed
+    senderChangeCids
+    meta = extraArgs.meta
+
+-- | Archive a holding and recreate it unlocked.
+unlockInputHolding :
+  HoldingV2.InstrumentId ->
+  HoldingV2.Account ->
+  ContractId CircleStablecoinHolding ->
+  Update (ContractId CircleStablecoinHolding)
+unlockInputHolding instrumentId account holdingCid = do
+  holding <- fetch holdingCid
+  assertMsg "input holding must belong to the sender"
+    (holding.account == account)
+  assertMsg "input holding is for a different instrument"
+    (holding.instrumentId == instrumentId)
+  assertMsg "input holding must be locked" (isSome holding.lock)
+  archive holdingCid
+  create holding with
+    lock = None

@@ -1,0 +1,94 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | M-of-n ECDSA signature verification for signed stablecoin intents.
+module Circle.Stablecoin.Common.SignatureVerifier (
+  SignerSignature,
+  isValidSignerKeyConfig,
+  sameSignerKeyConfig,
+  verifySignatures,
+) where
+
+import DA.Crypto.Text (isHex, secp256k1WithEcdsaOnly)
+import DA.List (unique)
+import DA.List.Total qualified as Total
+import DA.Text qualified as Text
+
+import Circle.Stablecoin.Common.Types
+
+type SignerSignature = (Int, SignatureHex)
+
+verifySignatures : SignerKeyConfig -> BytesHex -> [SignerSignature] -> Bool
+verifySignatures config payload signatures =
+  isValidSignerKeyConfig config
+    && length signatures >= config.threshold
+    && length signatures <= length config.keys
+    && areStrictlyAscending signatures
+    && unique (normalizeHexValues (signatureValues signatures))
+    && all (isValidSignature payload config.keys) signatures
+
+-- | Validates a signer-key configuration before it is persisted or used for
+-- signature verification. Key comparisons are case-insensitive because hex
+-- encodings with different letter casing name the same public key.
+isValidSignerKeyConfig : SignerKeyConfig -> Bool
+isValidSignerKeyConfig config =
+  config.threshold >= 1
+    && config.threshold <= length config.keys
+    && all isValidPublicKeyEncoding config.keys
+    && unique (normalizeHexValues config.keys)
+
+-- | Validates the canonical DER encoding expected by DA.Crypto.Text. This does
+-- not independently prove that the encoded coordinates lie on secp256k1.
+isValidPublicKeyEncoding : PublicKeyHex -> Bool
+isValidPublicKeyEncoding key =
+  let normalizedKey = Text.asciiToLower key
+  in
+    Text.length normalizedKey == 176
+      && isHex normalizedKey
+      && Text.take (Text.length secp256k1PublicKeyPrefix) normalizedKey == secp256k1PublicKeyPrefix
+
+-- DA.Crypto.Text uses this 24-byte X.509 SubjectPublicKeyInfo prefix,
+-- including the uncompressed-point marker; the coordinates add 64 bytes.
+secp256k1PublicKeyPrefix : Text
+secp256k1PublicKeyPrefix = "3056301006072a8648ce3d020106052b8104000a03420004"
+
+-- | Compares signer configurations by their cryptographic meaning. Hex case
+-- does not identify a different public key, but key order remains significant
+-- because signer signatures refer to keys by their list index.
+sameSignerKeyConfig : SignerKeyConfig -> SignerKeyConfig -> Bool
+sameSignerKeyConfig left right =
+  left.threshold == right.threshold
+    && normalizeHexValues left.keys == normalizeHexValues right.keys
+
+areStrictlyAscending : [SignerSignature] -> Bool
+areStrictlyAscending [] = True
+areStrictlyAscending [_] = True
+areStrictlyAscending ((keyIndex, _) :: (nextKeyIndex, nextSignature) :: rest) =
+  keyIndex < nextKeyIndex
+    && areStrictlyAscending ((nextKeyIndex, nextSignature) :: rest)
+
+signatureValues : [SignerSignature] -> [SignatureHex]
+signatureValues [] = []
+signatureValues ((_, signature) :: rest) = signature :: signatureValues rest
+
+normalizeHexValues : [Text] -> [Text]
+normalizeHexValues values = map Text.asciiToLower values
+
+isValidSignature : BytesHex -> [PublicKeyHex] -> SignerSignature -> Bool
+isValidSignature payload keys (keyIndex, signature) =
+  case keys Total.!! keyIndex of
+    Some key -> secp256k1WithEcdsaOnly signature payload key
+    None -> False

@@ -1,0 +1,99 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | v1 Holding interface coverage: a single stored `CircleStablecoinHolding`
+-- projects through both v1 and v2 views of the same underlying contract.
+module Circle.Stablecoin.Test.InteropV1.Holding where
+
+import DA.Assert ((===))
+import DA.Date (Month(..), date)
+import DA.Time (seconds, time)
+import Daml.Script
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Test.Common (usdcInstrumentId)
+import Splice.Api.Token.HoldingV1 qualified as HoldingV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.TokenStandard.Utils (basicAccount, downcast)
+
+-- | An unlocked `CircleStablecoinHolding` projects through both v1 and v2
+-- views. The v1 view is derived from the v2 view via Splice's
+-- `ForwardCompatible HoldingView` instance, so the whole v1 view must
+-- match `downcast v2View` — including `meta`. Asserting the projection
+-- once catches per-field regressions the previous field-by-field
+-- comparison could have missed.
+test_v1_holding_view_roundtrip_unlocked : Script ()
+test_v1_holding_view_roundtrip_unlocked = script do
+  admin <- allocateParty "v1-holding-admin"
+  owner <- allocateParty "v1-holding-owner"
+  let iid = usdcInstrumentId admin
+  concreteCid <- submit (actAs admin <> actAs owner) $ createCmd CircleStablecoinHolding with
+    instrumentId = iid
+    account = basicAccount owner
+    amount = 42.0
+    lock = None
+
+  let v1IfaceCid = toInterfaceContractId @HoldingV1.Holding concreteCid
+      v2IfaceCid = toInterfaceContractId @HoldingV2.Holding concreteCid
+
+  Some v1View <- queryInterfaceContractId admin v1IfaceCid
+  Some v2View <- queryInterfaceContractId admin v2IfaceCid
+
+  -- v1 view is the downcast of v2 view — end to end.
+  v1View === downcast v2View
+  -- Field spot-checks so a diff on failure points at the specific mismatch.
+  v1View.owner === owner
+  v1View.amount === 42.0
+  v1View.lock === None
+
+-- | A locked `CircleStablecoinHolding` — the shape a v1 wallet sees while
+-- a two-step transfer is pending — projects correctly under both views.
+-- Exercises the `Lock` v1↔v2 mapping (holders, expiresAt, expiresAfter,
+-- context) that the unlocked case never touches.
+test_v1_holding_view_roundtrip_locked : Script ()
+test_v1_holding_view_roundtrip_locked = script do
+  admin <- allocateParty "v1-holding-locked-admin"
+  owner <- allocateParty "v1-holding-locked-owner"
+  executor <- allocateParty "v1-holding-locked-executor"
+  let iid = usdcInstrumentId admin
+      lockExpiresAt = time (date 2100 Jan 1) 0 0 0
+      lockedFor = seconds 3600
+      lock = HoldingV2.Lock with
+        holders = [executor]
+        expiresAt = Some lockExpiresAt
+        expiresAfter = Some lockedFor
+        context = Some "settlement-locked-1"
+  concreteCid <- submit (actAs admin <> actAs owner) $ createCmd CircleStablecoinHolding with
+    instrumentId = iid
+    account = basicAccount owner
+    amount = 25.0
+    lock = Some lock
+
+  let v1IfaceCid = toInterfaceContractId @HoldingV1.Holding concreteCid
+      v2IfaceCid = toInterfaceContractId @HoldingV2.Holding concreteCid
+
+  Some v1View <- queryInterfaceContractId admin v1IfaceCid
+  Some v2View <- queryInterfaceContractId admin v2IfaceCid
+
+  v1View === downcast v2View
+  -- Confirm the lock made it through the projection.
+  case v1View.lock of
+    Some l -> do
+      l.holders === [executor]
+      l.expiresAt === Some lockExpiresAt
+      l.expiresAfter === Some lockedFor
+      l.context === Some "settlement-locked-1"
+    None -> assertFail "expected Some lock on the v1 view"

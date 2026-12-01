@@ -1,0 +1,300 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Tests for `CircleMintFactory` — the thin wrapper that constructs a
+-- CIP-0112 `Transfer` and delegates to the shared TransferFactory surface.
+module Circle.Stablecoin.Test.TransferFactory.MintWrapper where
+
+import DA.Assert ((===))
+import DA.Set qualified as Set
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Transfer.MintFactory
+import Circle.Stablecoin.Test.Common
+  ( burnResultMeta
+  , commandExtraArgs
+  , emptyExtraArgs
+  , mintResultMeta
+  , submitMustFailWithMessage
+  )
+import Circle.Stablecoin.Test.TransferFactory.Common
+import Splice.TokenStandard.Utils (basicAccount)
+
+-- | The wrapper forwards the caller's `requestedAt` / `executeBefore` to the
+-- delegated transfer instead of deriving a window from ledger time, and the
+-- forwarded `executeBefore` is range-checked by the transfer factory.
+test_mint_factory_wrapper_forwards_window : Script ()
+test_mint_factory_wrapper_forwards_window = script do
+  admin <- allocateParty "mint-window-admin"
+  minter <- allocateParty "mint-window-minter"
+  recipient <- allocateParty "mint-window-recipient"
+  ( transferFactoryCid
+    , mintFactoryCid
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  mintFactoryDisclosure <- requireDisclosure admin mintFactoryCid
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  -- Distinct from any window the wrapper could derive from ledger time.
+  let requestedAt = addRelTime now (seconds (-30))
+      executeBefore = addRelTime now (seconds 300)
+  tree <-
+    submitTree (actAs minter <> disclose mintFactoryDisclosure <> discloseMany disclosures) $
+      exerciseCmd mintFactoryCid CircleMintFactory_Mint with
+        minter
+        recipient
+        amount = 10.0
+        requestedAt
+        executeBefore
+        extraArgs = emptyExtraArgs
+  case transferFactoryArguments tree of
+    [transferArg] -> do
+      transferArg.transfer.requestedAt === requestedAt
+      transferArg.transfer.executeBefore === executeBefore
+    _ -> abort "wrapper mint did not delegate exactly one transfer"
+  -- An already-elapsed executeBefore is rejected by the delegated factory.
+  submitMustFailWithMessage
+    "at or past deadline 'transfer.executeBefore'"
+    (actAs minter <> disclose mintFactoryDisclosure <> discloseMany disclosures) $
+    exerciseCmd mintFactoryCid CircleMintFactory_Mint with
+      minter
+      recipient
+      amount = 10.0
+      requestedAt = now
+      executeBefore = now
+      extraArgs = emptyExtraArgs
+  -- As is a requestedAt in the future.
+  submitMustFailWithMessage
+    "strictly before deadline 'transfer.requestedAt'"
+    (actAs minter <> disclose mintFactoryDisclosure <> discloseMany disclosures) $
+    exerciseCmd mintFactoryCid CircleMintFactory_Mint with
+      minter
+      recipient
+      amount = 10.0
+      requestedAt = addRelTime now (seconds 60)
+      executeBefore = addRelTime now (seconds 300)
+      extraArgs = emptyExtraArgs
+
+-- | CircleMintFactory_Mint returns the created holding and forwards correlation
+-- metadata through the delegated transfer.
+test_mint_factory_wrapper_happy_path : Script ()
+test_mint_factory_wrapper_happy_path = script do
+  admin <- allocateParty "mint-wrapper-admin"
+  minter <- allocateParty "mint-wrapper-minter"
+  recipient <- allocateParty "mint-wrapper-recipient"
+  ( transferFactoryCid
+    , mintFactoryCid
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  mintFactoryDisclosure <- requireDisclosure admin mintFactoryCid
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  holdingCid <- do
+    let extraArgs = commandExtraArgs "mint-command-id"
+    now <- getTime
+    (mintResult, tree) <-
+      submitResultAndTree
+        (actAs minter <> disclose mintFactoryDisclosure <> discloseMany disclosures) $
+        exerciseCmd mintFactoryCid CircleMintFactory_Mint with
+          minter
+          recipient
+          amount = 10.0
+          requestedAt = now
+          executeBefore = addRelTime now (seconds 60)
+          extraArgs
+    -- The wrapper carries the delegated TransferInstructionResult's metadata.
+    mintResult.meta === mintResultMeta extraArgs.meta
+    holdings <- query @CircleStablecoinHolding recipient
+    case holdings of
+      [(cid, holding)] -> do
+        holding.account === basicAccount recipient
+        holding.amount === 10.0
+        holding.lock === None
+        assertHoldingsChange
+          tree
+          (mintHoldingsChange
+            admin minter recipient [toInterfaceContractId cid] 10.0 extraArgs.meta)
+        case transferFactoryArguments tree of
+          [transferArg] -> do
+            transferArg.extraArgs === extraArgs
+            transferArg.transfer.meta === extraArgs.meta
+          _ -> abort "wrapper mint did not delegate exactly one transfer"
+        pure cid
+      _ -> abort "wrapper mint did not create exactly one receiver holding"
+  Some _ <- queryContractId recipient holdingCid
+  assertAllowanceAndSupply admin minter 90.0 10.0
+
+-- | The legacy CircleMintFactory wrapper returns Some change for a partial burn.
+test_mint_factory_burn_delegates_with_change : Script ()
+test_mint_factory_burn_delegates_with_change = script do
+  admin <- allocateParty "wrapper-burn-admin"
+  minter <- allocateParty "wrapper-burn-minter"
+  (transferFactoryCid, mintFactoryCid, _) <-
+    createBurnInfrastructure admin minter False Set.empty (Set.singleton minter) 100.0
+  inputCid <- createHolding admin minter 70.0
+  let extraArgs = commandExtraArgs "burn-change-command-id"
+  (Some changeCid, tree) <-
+    exerciseMintFactoryBurnTree admin minter mintFactoryCid transferFactoryCid
+      [inputCid] 40.0 extraArgs
+  assertHoldingsChange
+    tree
+    (burnHoldingsChange
+      admin
+      minter
+      [toInterfaceContractId inputCid]
+      40.0
+      extraArgs.meta
+      [toInterfaceContractId changeCid])
+  case transferFactoryArguments tree of
+    [transferArg] -> do
+      transferArg.extraArgs === extraArgs
+      transferArg.transfer.meta === extraArgs.meta
+    _ -> abort "wrapper burn did not delegate exactly one transfer"
+  Some change <- queryContractId minter changeCid
+  change.amount === 30.0
+  None <- queryContractId minter inputCid
+  assertSupply admin 60.0
+
+-- | An exact wrapper burn returns None and forwards correlation metadata through
+-- the delegated transfer.
+test_mint_factory_burn_delegates_exact_amount : Script ()
+test_mint_factory_burn_delegates_exact_amount = script do
+  admin <- allocateParty "wrapper-exact-burn-admin"
+  minter <- allocateParty "wrapper-exact-burn-minter"
+  (transferFactoryCid, mintFactoryCid, _) <-
+    createBurnInfrastructure admin minter False Set.empty (Set.singleton minter) 100.0
+  inputCid <- createHolding admin minter 40.0
+  let extraArgs = commandExtraArgs "burn-command-id"
+  (None, tree) <-
+    exerciseMintFactoryBurnTree admin minter mintFactoryCid transferFactoryCid
+      [inputCid] 40.0 extraArgs
+  assertHoldingsChange
+    tree
+    (burnHoldingsChange
+      admin
+      minter
+      [toInterfaceContractId inputCid]
+      40.0
+      extraArgs.meta
+      [])
+  case transferFactoryArguments tree of
+    [transferArg] -> do
+      transferArg.extraArgs === extraArgs
+      transferArg.transfer.meta === extraArgs.meta
+    _ -> abort "wrapper burn did not delegate exactly one transfer"
+  None <- queryContractId minter inputCid
+  [] <- query @CircleStablecoinHolding minter
+  assertSupply admin 60.0
+
+-- | `CircleMintFactory_Burn` forwards its own `requestedAt` / `executeBefore`
+-- to the delegated transfer and range-checks them. `_Burn` builds its
+-- `Transfer` separately from `_Mint`, so it needs its own coverage.
+test_mint_factory_burn_forwards_window : Script ()
+test_mint_factory_burn_forwards_window = script do
+  admin <- allocateParty "burn-window-admin"
+  minter <- allocateParty "burn-window-minter"
+  (transferFactoryCid, mintFactoryCid, _) <-
+    createBurnInfrastructure admin minter False Set.empty (Set.singleton minter) 100.0
+  inputCid <- createHolding admin minter 40.0
+  submitters <-
+    mintFactoryBurnSubmitters admin minter mintFactoryCid transferFactoryCid True
+  now <- getTime
+  let requestedAt = addRelTime now (seconds (-30))
+      executeBefore = addRelTime now (seconds 300)
+      extraArgs = commandExtraArgs "burn-window-command-id"
+  (burnResult, tree) <- submitResultAndTree submitters $
+    exerciseCmd mintFactoryCid CircleMintFactory_Burn with
+      minter
+      holdingCids = [inputCid]
+      amount = 40.0
+      requestedAt
+      executeBefore
+      extraArgs
+  -- The wrapper carries the delegated TransferInstructionResult's metadata.
+  -- Non-empty, so returning `emptyMetadata` here would fail.
+  burnResult.meta === burnResultMeta extraArgs.meta
+  case transferFactoryArguments tree of
+    [transferArg] -> do
+      transferArg.transfer.requestedAt === requestedAt
+      transferArg.transfer.executeBefore === executeBefore
+    _ -> abort "wrapper burn did not delegate exactly one transfer"
+  inputCid2 <- createHolding admin minter 40.0
+  submitMustFailWithMessage
+    "at or past deadline 'transfer.executeBefore'"
+    submitters $
+    exerciseCmd mintFactoryCid CircleMintFactory_Burn with
+      minter
+      holdingCids = [inputCid2]
+      amount = 40.0
+      requestedAt = now
+      executeBefore = now
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage
+    "strictly before deadline 'transfer.requestedAt'"
+    submitters $
+    exerciseCmd mintFactoryCid CircleMintFactory_Burn with
+      minter
+      holdingCids = [inputCid2]
+      amount = 40.0
+      requestedAt = addRelTime now (seconds 60)
+      executeBefore = addRelTime now (seconds 300)
+      extraArgs = emptyExtraArgs
+
+-- | A minter who is not an issuer-state observer cannot burn without disclosing
+-- CircleStablecoinState, even when the other wrapper contracts are disclosed.
+test_mint_factory_burn_requires_state_disclosure : Script ()
+test_mint_factory_burn_requires_state_disclosure = script do
+  admin <- allocateParty "wrapper-disclosure-burn-admin"
+  minter <- allocateParty "wrapper-disclosure-burn-minter"
+  (transferFactoryCid, mintFactoryCid, _) <-
+    createBurnInfrastructure admin minter False Set.empty (Set.singleton minter) 100.0
+  inputCid <- createHolding admin minter 40.0
+  submitters <-
+    mintFactoryBurnSubmitters admin minter mintFactoryCid transferFactoryCid False
+  now <- getTime
+  submitMustFail submitters $
+    exerciseCmd mintFactoryCid CircleMintFactory_Burn with
+      minter
+      holdingCids = [inputCid]
+      amount = 40.0
+      requestedAt = now
+      executeBefore = addRelTime now (seconds 60)
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId minter inputCid
+  pure ()

@@ -1,0 +1,215 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Tests for the `CircleStablecoinBlocklist` template.
+module Circle.Stablecoin.Test.Blocklist where
+
+import DA.Action (void)
+import DA.Assert ((===))
+import DA.Set qualified as Set
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Test.Common (usdcInstrumentId)
+import Circle.Stablecoin.Test.TransferFactory.Common (requireDisclosure)
+
+-- | Admin creates a keyed blocklist and it resolves via `queryByKey`.
+test_blocklist_create_and_keyed_lookup : Script ()
+test_blocklist_create_and_keyed_lookup = script do
+  admin <- allocateParty "blocklist-create-admin"
+  let instrumentId = usdcInstrumentId admin
+  cid <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.empty
+  Some (keyedCid, keyedBlocklist) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  keyedCid === cid
+  keyedBlocklist.instrumentId === instrumentId
+  keyedBlocklist.entries === Set.empty
+
+-- | Non-admin parties cannot create a blocklist for the instrument.
+test_blocklist_non_admin_cannot_create : Script ()
+test_blocklist_non_admin_cannot_create = script do
+  admin <- allocateParty "blocklist-non-admin-create-admin"
+  attacker <- allocateParty "blocklist-non-admin-create-attacker"
+  let instrumentId = usdcInstrumentId admin
+  submitMustFail attacker $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.empty
+
+-- | `CircleStablecoinBlocklist_IsBlocklisted` reports membership.
+test_blocklist_is_blocklisted_choice : Script ()
+test_blocklist_is_blocklisted_choice = script do
+  admin <- allocateParty "blocklist-choice-admin"
+  blocked <- allocateParty "blocklist-choice-blocked"
+  unblocked <- allocateParty "blocklist-choice-unblocked"
+  let instrumentId = usdcInstrumentId admin
+  cid <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.singleton blocked
+  blockedResult <- submit admin $
+    exerciseCmd cid CircleStablecoinBlocklist_IsBlocklisted with
+      actor = admin
+      target = blocked
+  blockedResult.isBlocklisted === True
+  unblockedResult <- submit admin $
+    exerciseCmd cid CircleStablecoinBlocklist_IsBlocklisted with
+      actor = admin
+      target = unblocked
+  unblockedResult.isBlocklisted === False
+
+-- | Archive + recreate with an updated `entries` produces a successor
+-- keyed under the same `instrumentId` carrying the new set.
+test_blocklist_mutation_replaces_keyed_contract : Script ()
+test_blocklist_mutation_replaces_keyed_contract = script do
+  admin <- allocateParty "blocklist-mutation-admin"
+  target <- allocateParty "blocklist-mutation-target"
+  let instrumentId = usdcInstrumentId admin
+  cid0 <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.empty
+  submit admin $ archiveCmd cid0
+  cid1 <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.singleton target
+  Some (keyedCid, keyedBlocklist) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  keyedCid === cid1
+  keyedBlocklist.entries === Set.singleton target
+  -- Round-trip removal.
+  submit admin $ archiveCmd cid1
+  cid2 <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.empty
+  Some (roundtripCid, roundtripBlocklist) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  roundtripCid === cid2
+  roundtripBlocklist.entries === Set.empty
+
+-- | `_Add` inserts the target and produces a keyed successor. Idempotent.
+test_blocklist_add_choice : Script ()
+test_blocklist_add_choice = script do
+  admin <- allocateParty "blocklist-add-admin"
+  target <- allocateParty "blocklist-add-target"
+  let instrumentId = usdcInstrumentId admin
+  cid0 <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.empty
+  addResult1 <- submit admin $
+    exerciseCmd cid0 CircleStablecoinBlocklist_Add with target
+  let cid1 = addResult1.blocklistCid
+  Some (keyed1, keyed1Val) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  keyed1 === cid1
+  keyed1Val.entries === Set.singleton target
+  addResult2 <- submit admin $
+    exerciseCmd cid1 CircleStablecoinBlocklist_Add with target
+  let cid2 = addResult2.blocklistCid
+  Some (keyed2, keyed2Val) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  keyed2 === cid2
+  keyed2Val.entries === Set.singleton target
+
+-- | `_Remove` deletes the target and produces a keyed successor. Idempotent.
+test_blocklist_remove_choice : Script ()
+test_blocklist_remove_choice = script do
+  admin <- allocateParty "blocklist-remove-admin"
+  target <- allocateParty "blocklist-remove-target"
+  let instrumentId = usdcInstrumentId admin
+  cid0 <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.singleton target
+  removeResult1 <- submit admin $
+    exerciseCmd cid0 CircleStablecoinBlocklist_Remove with target
+  let cid1 = removeResult1.blocklistCid
+  Some (keyed1, keyed1Val) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  keyed1 === cid1
+  keyed1Val.entries === Set.empty
+  removeResult2 <- submit admin $
+    exerciseCmd cid1 CircleStablecoinBlocklist_Remove with target
+  let cid2 = removeResult2.blocklistCid
+  Some (keyed2, keyed2Val) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  keyed2 === cid2
+  keyed2Val.entries === Set.empty
+
+-- | `_AssertNotBlocklisted` passes on non-blocklisted targets and aborts
+-- on blocklisted ones. Batched form checks every target in the list.
+test_blocklist_assert_not_blocklisted_choice : Script ()
+test_blocklist_assert_not_blocklisted_choice = script do
+  admin <- allocateParty "blocklist-assert-admin"
+  blocked <- allocateParty "blocklist-assert-blocked"
+  clean1 <- allocateParty "blocklist-assert-clean1"
+  clean2 <- allocateParty "blocklist-assert-clean2"
+  let instrumentId = usdcInstrumentId admin
+  cid <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.singleton blocked
+  void $ submit admin $
+    exerciseCmd cid CircleStablecoinBlocklist_AssertNotBlocklisted with
+      actor = admin
+      targets = [clean1, clean2]
+  submitMustFail admin $
+    exerciseCmd cid CircleStablecoinBlocklist_AssertNotBlocklisted with
+      actor = admin
+      targets = [blocked]
+  submitMustFail admin $
+    exerciseCmd cid CircleStablecoinBlocklist_AssertNotBlocklisted with
+      actor = admin
+      targets = [clean1, blocked, clean2]
+
+-- | A non-admin with the blocklist disclosed cannot exercise `_Add`.
+-- The submission fails on the choice's admin controller — not on
+-- disclosure or fetch — and the keyed contract is unchanged.
+test_blocklist_non_admin_cannot_add : Script ()
+test_blocklist_non_admin_cannot_add = script do
+  admin <- allocateParty "blocklist-add-attacker-admin"
+  attacker <- allocateParty "blocklist-add-attacker"
+  target <- allocateParty "blocklist-add-attacker-target"
+  let instrumentId = usdcInstrumentId admin
+  cid <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.empty
+  blocklistDisclosure <- requireDisclosure admin cid
+  submitMustFail
+    (actAs attacker <> disclose blocklistDisclosure) $
+    exerciseCmd cid CircleStablecoinBlocklist_Add with target
+  Some (keyedCid, keyedBlocklist) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  keyedCid === cid
+  keyedBlocklist.entries === Set.empty
+
+-- | A non-admin with the blocklist disclosed cannot exercise `_Remove`.
+-- The submission fails on the choice's admin controller and the entries
+-- set is unchanged.
+test_blocklist_non_admin_cannot_remove : Script ()
+test_blocklist_non_admin_cannot_remove = script do
+  admin <- allocateParty "blocklist-remove-attacker-admin"
+  attacker <- allocateParty "blocklist-remove-attacker"
+  target <- allocateParty "blocklist-remove-attacker-target"
+  let instrumentId = usdcInstrumentId admin
+  cid <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.singleton target
+  blocklistDisclosure <- requireDisclosure admin cid
+  submitMustFail
+    (actAs attacker <> disclose blocklistDisclosure) $
+    exerciseCmd cid CircleStablecoinBlocklist_Remove with target
+  Some (keyedCid, keyedBlocklist) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  keyedCid === cid
+  keyedBlocklist.entries === Set.singleton target

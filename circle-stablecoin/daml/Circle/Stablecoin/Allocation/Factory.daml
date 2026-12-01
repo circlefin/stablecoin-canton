@@ -1,0 +1,463 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Instrument-generic CIP-0112 allocation-factory surface, the v1
+-- companion allocation template, and the settlement-factory that binds
+-- them at batch settle time.
+--
+-- All three templates are colocated because they reference each other
+-- directly: `CircleStablecoinAllocationV1.allocation_executeTransferImpl`
+-- fetches `CircleStablecoinSettlementFactory` by key, and
+-- `CircleStablecoinSettlementFactory.settleBatchImpl` downcasts to
+-- `CircleStablecoinAllocation` / `CircleStablecoinAllocationV1` via
+-- `fromInterface` — a module-level cycle. Colocation keeps every one of
+-- these references intra-module and removes the cycle.
+--
+-- The pure input-validation helpers and the shared v2 `promote` /
+-- `promoteCore` bodies still live in `Allocation.Dispatch`.
+module Circle.Stablecoin.Allocation.Factory where
+
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Foldable (forA_, mapA_)
+import DA.Optional (fromOptional, isNone, whenSome)
+
+import Circle.Stablecoin.Allocation
+import Circle.Stablecoin.Allocation.Dispatch
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.State
+import Splice.Api.Token.AllocationInstructionV1 qualified as AllocationInstructionV1
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.AllocationV1 qualified as AllocationV1
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (ExtraArgs(..), emptyChoiceContext, emptyMetadata)
+import Splice.TokenStandard.Utils (
+    allocationFactoryV1_allocateDefaultImplUsingV2,
+    allocationV1_cancelDefaultImplUsingV2,
+    allocationV1_executeTransferDefaultImplUsingV2,
+    allocationV1_withdrawDefaultImplUsingV2,
+    burnAccount,
+    canViewAsAllocationV1,
+    checkActors,
+    ensureBasicAccount,
+    isValidAllocationSpecificationV2,
+    isValidSettlementInfoV2,
+    mintAccount,
+    publicFetchDefaultImpl,
+    regularAccountOwner,
+    requireMatchExpected,
+    settlementFactoryV2_settleBatchDefaultImpl,
+    validateNextIterationArgs,
+    viewAsAllocationV1,
+  )
+
+-- | Which allocation shape to create on a successful factory allocate call.
+-- v2 is canonical; v1 is produced when the caller reaches us via the v1
+-- factory interface instance (which threads `CreateV1Allocation` through).
+data AllocationKind = CreateV2Allocation | CreateV1Allocation
+  deriving (Eq, Show)
+
+-- | Instrument-scoped CIP-0112 allocation factory.
+--
+-- Implements both the v2 and v1 `AllocationFactory` interfaces on the same
+-- template. The v2 facet dispatches directly through `dispatchAllocate
+-- CreateV2Allocation None`; the v1 facet routes through Splice's
+-- `allocationFactoryV1_allocateDefaultImplUsingV2` bridge which converts
+-- the v1 request to v2 shape and calls `dispatchAllocate
+-- CreateV1Allocation (Some allocateBefore)`. The bridge always passes
+-- `actors = [sender]`, which is the authorizer `dispatchAllocate` requires.
+template CircleStablecoinAllocationFactory
+  with
+    instrumentId : HoldingV2.InstrumentId
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    interface instance AllocationInstructionV2.AllocationFactory for CircleStablecoinAllocationFactory where
+      view = AllocationInstructionV2.AllocationFactoryView with
+        admin = instrumentId.admin
+        meta = emptyMetadata
+
+      allocationFactory_allocateImpl _self arg =
+        dispatchAllocate CreateV2Allocation None instrumentId arg
+
+      allocationFactory_publicFetchImpl =
+        publicFetchDefaultImpl this
+
+      -- Executors already observe the created allocation, so adding them
+      -- here would only widen them to the whole exercise subtree.
+      allocationFactory_allocateExtraObservers _arg = []
+
+    interface instance AllocationInstructionV1.AllocationFactory for CircleStablecoinAllocationFactory where
+      view = AllocationInstructionV1.AllocationFactoryView with
+        admin = instrumentId.admin
+        meta = emptyMetadata
+
+      allocationFactory_publicFetchImpl self arg = do
+        requireMatchExpected ("arg.expectedAdmin", arg.expectedAdmin)
+          instrumentId.admin
+        publicFetchDefaultImpl this self arg
+
+      allocationFactory_allocateImpl =
+        allocationFactoryV1_allocateDefaultImplUsingV2 instrumentId.admin
+          (\allocateBefore _selfV2 argV2 ->
+             dispatchAllocate CreateV1Allocation allocateBefore instrumentId argV2)
+
+-- | v1 compatibility wrapper around a `CircleStablecoinAllocation`.
+-- Creatable only when the wrapped allocation is v1-projectable — single
+-- sender-side transfer leg, no iterated funding, not committed.
+template CircleStablecoinAllocationV1
+  with
+    inner : CircleStablecoinAllocation
+    allocateBefore : Optional Time
+  where
+    signatory (signatory inner)
+    observer (observer inner)
+    ensure
+      ensure inner &&
+      canViewAsAllocationV1 (allocateBefore, inner)
+
+    -- v1 Cancel and Withdraw are consuming — their callbacks pass
+    -- `pure ()` for `archiveSelf` so the choice handles archival.
+    -- ExecuteTransfer resolves both factory CIDs via `fetchByKey` on
+    -- `instrumentId` (both templates are keyed, maintainer = admin;
+    -- authority comes from `admin` being a signatory of this template so
+    -- the choice body has admin authorization in scope).
+    interface instance AllocationV1.Allocation for CircleStablecoinAllocationV1 where
+      view = viewAsAllocationV1 (allocateBefore, inner)
+
+      allocation_executeTransferImpl self arg = do
+        (allocationFactoryCid, _) <-
+          fetchByKey @CircleStablecoinAllocationFactory inner.instrumentId
+        (settlementFactoryCid, _) <-
+          fetchByKey @CircleStablecoinSettlementFactory inner.instrumentId
+        -- v1 ExecuteTransfer is consuming; the bridge forwards our CID to
+        -- `SettleBatch`, which then needs a live sender allocation to
+        -- consume. Recreate the companion so the bridge sees a fresh CID.
+        -- Preserve the chain ancestor across successive recreations —
+        -- `fromOptional self inner.originalAllocationCid` keeps the earliest
+        -- CID once one has been set, matching Splice's `TestTokenV2` shape
+        -- and this repo's own v2 settle path (`Allocation.daml:341-342`).
+        -- `arg.extraArgs.context` is forwarded unchanged to Splice's bridge
+        -- but not consumed by any Circle code path — stale
+        -- `"allocation-factory"` / `"settlement-factory"` entries from old
+        -- wallet payloads are silently ignored (both CIDs come from the
+        -- `fetchByKey` above).
+        let recreatedInner = inner with
+              originalAllocationCid =
+                Some (fromOptional (coerceContractId self) inner.originalAllocationCid)
+        newSelf <- create this with inner = recreatedInner
+        allocationV1_executeTransferDefaultImplUsingV2
+          (toInterfaceContractId allocationFactoryCid)
+          (toInterfaceContractId settlementFactoryCid)
+          (toInterface @AllocationV2.Allocation recreatedInner)
+          (toInterfaceContractId @AllocationV1.Allocation newSelf)
+          arg
+
+      allocation_cancelImpl =
+        allocationV1_cancelDefaultImplUsingV2
+          (toInterface @AllocationV1.Allocation this)
+          (\_self argV2 -> cancelAllocationCore inner argV2 (pure ()))
+
+      allocation_withdrawImpl =
+        allocationV1_withdrawDefaultImplUsingV2
+          (toInterface @AllocationV1.Allocation this)
+          (\_self argV2 -> withdrawAllocationCore inner argV2 (pure ()))
+
+    -- v2 interface: v2 callers see the same underlying allocation and can
+    -- exercise Settle / Cancel / Withdraw. `SettlementFactory_SettleBatch`
+    -- operates via v2 interface CIDs, so this facet lets v1-companion
+    -- allocations participate in batch settlement of v1-shape trades.
+    interface instance AllocationV2.Allocation for CircleStablecoinAllocationV1 where
+      view = view (toInterface @AllocationV2.Allocation inner)
+
+      allocation_settleExtraObservers _arg = observer this
+      allocation_cancelExtraObservers _arg = observer this
+      allocation_withdrawExtraObservers _arg = observer this
+
+      allocation_settleImpl self arg =
+        settleAllocationCore inner self arg $
+          archive (fromInterfaceContractId @CircleStablecoinAllocationV1 self)
+
+      allocation_cancelImpl self arg =
+        cancelAllocationCore inner arg $
+          archive (fromInterfaceContractId @CircleStablecoinAllocationV1 self)
+
+      allocation_withdrawImpl self arg =
+        withdrawAllocationCore inner arg $
+          archive (fromInterfaceContractId @CircleStablecoinAllocationV1 self)
+
+-- | v1 `allocateBefore` guard: reject if the deadline has already passed,
+-- or if it exceeds `settlementDeadline` (allocation must precede
+-- settlement). `None` accepts.
+validateV1AllocateBefore :
+  Optional Time -> Optional Time -> Update ()
+validateV1AllocateBefore _ None = pure ()
+validateV1AllocateBefore settlementDeadline (Some deadline) = do
+  assertWithinDeadline "allocation.allocateBefore" deadline
+  assertMsg "v1 allocateBefore must not exceed settlementDeadline"
+    (optional True (deadline <=) settlementDeadline)
+
+-- | True if the allocation authorizer or any otherside is the given special account.
+involvesSpecialAccount :
+  HoldingV2.Account -> AllocationV2.AllocationSpecification -> Bool
+involvesSpecialAccount special allocation =
+  allocation.authorizer == special ||
+  any (\leg -> leg.otherside == special) allocation.transferLegSides
+
+-- | Reject Allocate on mint/burn special accounts, then validate and promote.
+-- Only the authorizer can call this. `kind` selects v2-primary vs v1
+-- companion template creation; `allocateBefore` is the v1-only deadline
+-- carried through to v1 companions (ignored for `CreateV2Allocation`).
+dispatchAllocate :
+  AllocationKind ->
+  Optional Time ->
+  HoldingV2.InstrumentId ->
+  AllocationInstructionV2.AllocationFactory_Allocate ->
+  Update AllocationInstructionV2.AllocationInstructionResult
+dispatchAllocate kind allocateBefore instrumentId arg = do
+  let allocation = arg.allocation
+  let settlement = arg.settlement
+  assertDeadlineExceeded "allocation.requestedAt" arg.requestedAt
+  let involvesMint = involvesSpecialAccount mintAccount allocation
+  let involvesBurn = involvesSpecialAccount burnAccount allocation
+  assertMsg "cannot mix mint and burn accounts in one allocation"
+    (not (involvesMint && involvesBurn))
+  if involvesMint then
+    abort "AllocationFactory_Allocate mint is not supported"
+  else if involvesBurn then
+    abort "AllocationFactory_Allocate burn is not supported"
+  else do
+    assertMsg "invalid settlement info" (isValidSettlementInfoV2 settlement)
+    assertMsg "invalid allocation specification"
+      (isValidAllocationSpecificationV2 (\iid -> iid == instrumentId.id) allocation)
+    assertMsg "allocation admin must match factory admin"
+      (allocation.admin == instrumentId.admin)
+    -- Iterated settlement is allowed. Positivity (per amount > 0) is
+    -- enforced by Splice's shared `validateNextIterationArgs`; the
+    -- instrument-key match on `allocation.nextIterationFunding` is
+    -- enforced by `isValidAllocationSpecificationV2` above.
+    -- `extraTransferLegSides` is [] here because this is create-time —
+    -- extras only appear on Settle.
+    validateNextIterationArgs "AllocationFactory_Allocate" True []
+      allocation.nextIterationFunding
+    assertMsg "committed allocation requires a settlement deadline"
+      (not (allocation.committed && isNone allocation.settlementDeadline))
+    whenSome allocation.settlementDeadline $
+      assertWithinDeadline "allocation.settlementDeadline"
+    -- v2 requests carry `None` and skip the check.
+    validateV1AllocateBefore allocation.settlementDeadline allocateBefore
+    ensureBasicAccount "authorizer" allocation.authorizer
+    mapA_ (\leg -> ensureBasicAccount "otherside" leg.otherside) allocation.transferLegSides
+    -- The admin cannot own a holding, so an allocation funded by or paying
+    -- the admin could never settle. Reject it here rather than let it abort
+    -- a whole settlement batch later. This covers the legs fixed at
+    -- allocation; legs an executor adds at settlement through
+    -- `extraTransferLegSides` are not checked here.
+    assertMsg "allocation party cannot be the instrument admin"
+      (all (\account -> account.owner /= Some instrumentId.admin)
+        (allocation.authorizer :: map (.otherside) allocation.transferLegSides))
+
+    (_, state) <- fetchByKey @CircleStablecoinState instrumentId
+    assertMsg "instrument is paused" (not state.paused)
+
+    let authorizer = regularAccountOwner allocation.authorizer
+    checkActors arg.actors [[authorizer]]
+    directAllocate kind allocateBefore instrumentId arg allocation settlement authorizer
+
+-- | Validate authorizer inputs, then promote to a funded allocation via
+-- `promote` (v2 primary; defined in `Allocation.Dispatch`) or `promoteV1`
+-- (v1 companion; below).
+directAllocate :
+  AllocationKind ->
+  Optional Time ->
+  HoldingV2.InstrumentId ->
+  AllocationInstructionV2.AllocationFactory_Allocate ->
+  AllocationV2.AllocationSpecification ->
+  AllocationV2.SettlementInfo ->
+  Party ->
+  Update AllocationInstructionV2.AllocationInstructionResult
+directAllocate kind allocateBefore instrumentId arg allocation settlement authorizer = do
+  let inputCids = map (fromInterfaceContractId @CircleStablecoinHolding)
+        arg.inputHoldingCids
+  requireValidInputs instrumentId authorizer
+    (requiredBacking instrumentId allocation) inputCids
+  -- Both shapes anchor `createdAt` on the caller's `arg.requestedAt`.
+  case kind of
+    CreateV2Allocation ->
+      promote instrumentId allocation settlement inputCids arg.requestedAt arg.extraArgs
+    CreateV1Allocation ->
+      promoteV1 instrumentId allocation settlement inputCids arg.requestedAt arg.extraArgs
+        allocateBefore
+
+-- | v1 promotion: wraps the inner v2 record in a `CircleStablecoinAllocationV1`
+-- companion carrying the v1-only `allocateBefore` deadline. Uses caller's
+-- `requestedAt` for `createdAt` so `settlement.requestedAt` round-trips through
+-- the v1 view. `expiresAt` is derived by `promoteCore`, so v1 gets the same
+-- per-iteration cap as v2. The v1 view still reports the uncapped
+-- `settleBefore`, and carries the capped value to v1 wallets as CIP-0112's
+-- expiry metadata key.
+promoteV1 :
+  HoldingV2.InstrumentId ->
+  AllocationV2.AllocationSpecification ->
+  AllocationV2.SettlementInfo ->
+  [ContractId CircleStablecoinHolding] ->
+  Time ->
+  ExtraArgs ->
+  Optional Time ->
+  Update AllocationInstructionV2.AllocationInstructionResult
+promoteV1 instrumentId allocation settlement inputCids requestedAt extraArgs allocateBefore =
+  promoteCore instrumentId allocation settlement inputCids
+    requestedAt
+    extraArgs $ \inner -> do
+      cid <- create CircleStablecoinAllocationV1 with
+        inner
+        allocateBefore
+      pure (toInterfaceContractId cid)
+
+-- | Keyed V2 settlement factory scoped by its instrument identifier.
+--
+-- SettleBatch delegates to Splice's exported
+-- `settlementFactoryV2_settleBatchDefaultImpl`, which:
+--
+--   * Requires `arg.actors` to set-equal `arg.settlement.executors`
+--     (admin authority is threaded to the per-allocation `Allocation_Settle`
+--     internally, not required at the batch level).
+--   * Validates `transferLegs` (unique ids, positive amounts).
+--   * Fetches each `finalizedAllocation.allocationCid`, checks its admin
+--     and settlement match the batch's, and validates its next-iteration
+--     args.
+--   * Ensures batch `transferLegs` and per-allocation transfer-leg-sides
+--     line up exactly — no missing or superfluous authorizations.
+--   * For each allocation, exercises `Allocation_Settle` with
+--     `actors = allocation.admin :: settlement.executors` and per-
+--     allocation `extraTransferLegSides` / `nextIterationFunding`.
+--   * Returns each allocation's `AllocationResult` in
+--     `allocationSettleResults`.
+template CircleStablecoinSettlementFactory
+  with
+    instrumentId : HoldingV2.InstrumentId
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    interface instance AllocationV2.SettlementFactory for CircleStablecoinSettlementFactory where
+      view = AllocationV2.SettlementFactoryView with
+        admin = instrumentId.admin
+        meta = emptyMetadata
+
+      settlementFactory_settleBatchImpl self arg = do
+        -- Splice's helper only enforces `allocation.admin == admin`; it never
+        -- looks at `instrumentId.id`. This codebase is instrument-generic (the
+        -- same admin can issue multiple stablecoins, each with its own keyed
+        -- factory), so we have to scope every leg to *this* factory's
+        -- instrument ourselves — otherwise a batch of, say, EURC legs +
+        -- allocations under the same admin would successfully settle through
+        -- the USDC factory.
+        assertMsg "settle-batch transfer legs must match factory instrument"
+          (all (\leg -> leg.instrumentId == instrumentId.id) arg.transferLegs)
+        -- Splice's helper also accepts a fully empty batch as a vacuous no-op
+        -- (empty uniqueness/authorization sets both pass). Reject the
+        -- entirely-empty case so an executor can't record a successful
+        -- "settlement" that touches nothing.
+        --
+        -- Allowing `transferLegs = []` when `allocations` is non-empty is a
+        -- deliberate departure from `SettlementFactory_SettleBatch`'s
+        -- docstring "There MUST be at least one transfer leg" — but it's
+        -- backed by Splice's own conformance test
+        -- `TestIteratedSettlement.test_refresh_and_withdrawal` which
+        -- passes `transferLegs = []` plus one finalized allocation to run
+        -- a billing refresh (funding rolls forward without any transfer).
+        -- With no legs, `fetchAndValidateAllocations` treats every stored
+        -- leg as superfluous, so only iterated allocations with empty
+        -- stored legs actually route through this path in practice.
+        assertMsg "settle-batch requires at least one transfer leg or one allocation"
+          (not (null arg.transferLegs) || not (null arg.allocations))
+        -- Reject any allocation CID that isn't one of our concrete templates.
+        -- Splice's helper would otherwise `fetch` through the
+        -- `AllocationV2.Allocation` interface and trust the view's `admin`
+        -- field. A forged template implementing that interface with
+        -- `allocation.admin = <our admin>` in its view would pass the helper's
+        -- checks, then run its `allocation_settleImpl` with admin authority
+        -- inherited from this factory's signatory set — enabling arbitrary
+        -- admin-authorized side effects (phantom holdings, blocklist edits,
+        -- supply mutation).
+        --
+        -- `fromInterface` downcasts to a concrete template on template
+        -- identity — the `(package ID, module, template name)` triple,
+        -- where the package ID is a hash over the entire package
+        -- contents. Both parts are non-forgeable, so `fromInterface`
+        -- returns `None` for any foreign template. We match against our
+        -- two allowed shapes and also scope the allocation's own
+        -- `instrumentId` to this factory's — same-admin
+        -- cross-instrument allocations shouldn't route through this
+        -- factory.
+        --
+        -- Invariant: `CircleStablecoinSettlementFactory`,
+        -- `CircleStablecoinAllocation`, and
+        -- `CircleStablecoinAllocationV1` must ship in the same package
+        -- (guaranteed here by colocation in this module). If they split
+        -- into different packages, package-preference resolution can
+        -- make the fetched template's package ID differ from the
+        -- compiled-in one, and every legitimate settlement would fail
+        -- this identity check.
+        forA_ arg.allocations $ \fa -> do
+          allocationValue <- fetch fa.allocationCid
+          let allocInstrumentId =
+                case fromInterface @CircleStablecoinAllocation allocationValue of
+                  Some a -> Some a.instrumentId
+                  None ->
+                    (\v1 -> v1.inner.instrumentId) <$>
+                      fromInterface @CircleStablecoinAllocationV1 allocationValue
+          case allocInstrumentId of
+            None ->
+              abort $
+                "settle-batch: allocation must be a Circle-issued template: "
+                  <> show fa.allocationCid
+            Some allocIid ->
+              assertMsg
+                ("settle-batch: allocation must match factory instrument: "
+                  <> show fa.allocationCid)
+                (allocIid == instrumentId)
+        -- Drop the batch-level `ChoiceContext` before it reaches each
+        -- per-allocation `Allocation_Settle`. That `extraArgs` gets copied
+        -- onto every `EventLog_HoldingsChange` emitted by
+        -- `allocation_settleImpl`, and each event is observable by that
+        -- allocation's authorizer — forwarding a multi-account batch's raw
+        -- context would leak entries meant for one authorizer to another.
+        -- Preserve `meta` so caller-supplied metadata still reaches each
+        -- per-allocation event. Splice's private-asset TestToken filters
+        -- the account map down to the current authorizer before delegation;
+        -- Circle currently doesn't consume settlement choice context at
+        -- all, so clearing it entirely is safe and stricter than a
+        -- per-authorizer filter.
+        settlementFactoryV2_settleBatchDefaultImpl
+          (\_ settleArg ->
+            pure ExtraArgs with
+              context = emptyChoiceContext
+              meta = settleArg.extraArgs.meta)
+          instrumentId.admin
+          self
+          arg
+
+      settlementFactory_publicFetchImpl =
+        publicFetchDefaultImpl this
+
+      settlementFactory_settleBatchExtraObservers _arg = []

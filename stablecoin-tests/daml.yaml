@@ -1,0 +1,53 @@
+# Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: circle-stablecoin-tests
+source: daml
+version: 0.1.0
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
+data-dependencies:
+  - ../circle-stablecoin/.daml/dist/circle-stablecoin-0.1.2.dar
+  - ../circle-api-stablecoin-token-split-v1/.daml/dist/circle-api-stablecoin-token-split-v1-0.1.0.dar
+  - ../dars/vendor/splice-api-token-metadata-v1-1.0.0.dar
+  - ../dars/vendor/splice-api-token-holding-v1-1.0.0.dar
+  - ../dars/vendor/splice-api-token-holding-v2-1.0.0.dar
+  - ../dars/vendor/splice-api-token-transfer-events-v2-1.0.0.dar
+  - ../dars/vendor/splice-api-token-transfer-instruction-v1-1.0.0.dar
+  - ../dars/vendor/splice-api-token-transfer-instruction-v2-1.0.0.dar
+  - ../dars/vendor/splice-api-token-allocation-v1-1.0.0.dar
+  - ../dars/vendor/splice-api-token-allocation-v2-1.0.0.dar
+  - ../dars/vendor/splice-api-token-allocation-instruction-v1-1.0.0.dar
+  - ../dars/vendor/splice-api-token-allocation-instruction-v2-1.0.0.dar
+  - ../dars/vendor/splice-token-standard-utils-2.0.0.dar
+  - ../dars/vendor/daml-props-0.1.0.dar
+  - ../stablecoin-tests-fixtures/.daml/dist/circle-stablecoin-tests-fixtures-0.1.0.dar
+build-options:
+  - --target=2.3
+  # daml-props is an LF 2.1 data dependency without explicit Serializable
+  # instances, so the test package cannot enable explicit serializability.
+  - --ghc-option=-Wunused-top-binds
+  - --ghc-option=-Wunused-matches
+  - --ghc-option=-Wunused-do-bind
+  - --ghc-option=-Wincomplete-uni-patterns
+  - --ghc-option=-Wredundant-constraints
+  - --ghc-option=-Wmissing-signatures
+  - --ghc-option=-Werror
+components:
+  - oci://europe-docker.pkg.dev/da-images/public/components/damlc:3.5.2@sha256:41603cd5f75a51cd7e41b7116f148a4be8f88257f939a685adc0a09e1e01450f
+  - oci://europe-docker.pkg.dev/da-images/public/components/daml-script:3.5.2@sha256:1e199dcf01c3bd2ad772f8cc6d486fff45fe441693cdfc4f0c73ca0dbbca6f8d

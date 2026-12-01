@@ -1,0 +1,356 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Administrative state and counter transition tests.
+module Circle.Stablecoin.Test.State where
+
+import DA.Assert ((===))
+import DA.Foldable (mapA_)
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Instrument.MinterState
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (submitMustFailWithMessage, usdcInstrumentId, usdcMetadata)
+import Circle.Stablecoin.Instrument.TotalSupply
+import Circle.Stablecoin.Common.Types
+
+-- | The state singleton carries all structural fields and is resolvable by key.
+test_state_create_and_lookup : Script ()
+test_state_create_and_lookup = script do
+  admin <- allocateParty "state-admin"
+  owner <- allocateParty "state-owner"
+  masterMinter <- allocateParty "state-master-minter"
+  blocklister <- allocateParty "state-blocklister"
+  unblocklister <- allocateParty "state-unblocklister"
+  pauser <- allocateParty "state-pauser"
+  metadataUpdater <- allocateParty "state-metadata-updater"
+  controllerParty <- allocateParty "state-controller"
+  minter <- allocateParty "state-minter"
+  let instrumentId = usdcInstrumentId admin
+  let signerConfig = SignerKeyConfig with
+        keys = ["02abcdef"]
+        threshold = 1
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner
+    masterMinter
+    blocklister
+    unblocklister
+    pauser
+    metadataUpdater
+    enabledMinters = Set.singleton minter
+    minterControllers = Map.fromList [(controllerParty, minter)]
+    paused = False
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.fromList [(owner, signerConfig)]
+    authorizedSignerNonces = Map.fromList [(owner, 0)]
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  Some state <- queryContractId admin stateCid
+  state.instrumentId === instrumentId
+  state.owner === owner
+  state.blocklister === blocklister
+  state.unblocklister === unblocklister
+  state.metadataUpdater === metadataUpdater
+  state.paused === False
+  None <- queryContractId unblocklister stateCid
+  Some (keyCid, keyedState) <- queryByKey @CircleStablecoinState admin instrumentId
+  keyCid === stateCid
+  keyedState.minterControllers === Map.fromList [(controllerParty, minter)]
+  -- This asserts the intended admin bootstrap flow, not Canton-wide key
+  -- uniqueness; LF 2.3 permits multiple active contracts with one key.
+  allStates <- queryAllByKey @CircleStablecoinState admin instrumentId
+  map fst allStates === [stateCid]
+
+-- | State views expose every configured role and compliance value without consumption.
+test_state_read_views : Script ()
+test_state_read_views = script do
+  admin <- allocateParty "state-views-admin"
+  owner <- allocateParty "state-views-owner"
+  masterMinter <- allocateParty "state-views-master-minter"
+  blocklister <- allocateParty "state-views-blocklister"
+  unblocklister <- allocateParty "state-views-unblocklister"
+  pauser <- allocateParty "state-views-pauser"
+  metadataUpdater <- allocateParty "state-views-metadata-updater"
+  minterController <- allocateParty "state-views-controller"
+  unmappedController <- allocateParty "state-views-unmapped-controller"
+  minter <- allocateParty "state-views-minter"
+  disabledMinter <- allocateParty "state-views-disabled-minter"
+  blockedParty <- allocateParty "state-views-blocked"
+  unblockedParty <- allocateParty "state-views-unblocked"
+  outsider <- allocateParty "state-views-outsider"
+  let instrumentId = usdcInstrumentId admin
+  _ <- submit admin $ createCmd CircleStablecoinMinterState with
+    instrumentId
+    minter
+    allowance = 125.0
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner
+    masterMinter
+    blocklister
+    unblocklister
+    pauser
+    metadataUpdater
+    enabledMinters = Set.singleton minter
+    minterControllers = Map.fromList [(minterController, minter)]
+    paused = True
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  blocklistCid <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.singleton blockedParty
+
+  pausedResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_IsPaused with actor = admin
+  pausedResult.paused === True
+  blockedResult <- submit admin $
+    exerciseCmd blocklistCid CircleStablecoinBlocklist_IsBlocklisted with
+      actor = admin
+      target = blockedParty
+  blockedResult.isBlocklisted === True
+  unblockedResult <- submit admin $
+    exerciseCmd blocklistCid CircleStablecoinBlocklist_IsBlocklisted with
+      actor = admin
+      target = unblockedParty
+  unblockedResult.isBlocklisted === False
+  ownerResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetOwner with actor = admin
+  ownerResult.owner === owner
+  masterMinterResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetMasterMinter with actor = admin
+  masterMinterResult.masterMinter === masterMinter
+  blocklisterResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetBlocklister with actor = admin
+  blocklisterResult.blocklister === blocklister
+  unblocklisterResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetUnblocklister with actor = admin
+  unblocklisterResult.unblocklister === unblocklister
+  pauserResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetPauser with actor = admin
+  pauserResult.pauser === pauser
+  adminResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetAdmin with actor = admin
+  adminResult.admin === admin
+  metadataResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetMetadata with actor = admin
+  metadataResult.metadata === usdcMetadata
+  metadataUpdaterResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetMetadataUpdater with actor = admin
+  metadataUpdaterResult.metadataUpdater === metadataUpdater
+  pendingOwnerResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetPendingOwner with actor = admin
+  pendingOwnerResult.pendingOwner === None
+  minterResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetMinterForController with
+      actor = admin
+      minterController
+  minterResult.minter === Some minter
+  missingMinterResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetMinterForController with
+      actor = admin
+      minterController = unmappedController
+  missingMinterResult.minter === None
+  isMinterResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_IsMinter with actor = admin; minter
+  isMinterResult.isMinter === True
+  isNotMinterResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_IsMinter with
+      actor = admin
+      minter = disabledMinter
+  isNotMinterResult.isMinter === False
+  allowanceResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetMinterAllowance with
+      actor = admin
+      minter
+  allowanceResult.allowance === 125.0
+  disabledAllowanceResult <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetMinterAllowance with
+      actor = admin
+      minter = disabledMinter
+  disabledAllowanceResult.allowance === 0.0
+
+  mapA_ (assertStateNotVisible stateCid)
+    [ owner
+    , masterMinter
+    , blocklister
+    , unblocklister
+    , pauser
+    , metadataUpdater
+    , minterController
+    ]
+  -- The owner controls the state view. `IsMinter` reads the state payload, but
+  -- `GetMinterAllowance` fetches the keyed minter state, so it needs the
+  -- admin's read visibility.
+  observerIsMinterResult <- submit (actAs owner <> readAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_IsMinter with actor = owner; minter
+  observerIsMinterResult.isMinter === True
+  observerAllowanceResult <- submit (actAs owner <> readAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_GetMinterAllowance with
+      actor = owner
+      minter
+  observerAllowanceResult.allowance === 125.0
+  submitMustFail outsider $
+    exerciseCmd stateCid CircleStablecoinState_IsPaused with actor = outsider
+
+  Some remainingState <- queryContractId admin stateCid
+  remainingState.instrumentId === instrumentId
+
+-- | The allowance view follows `enabledMinters`, not the keyed contract: a
+-- minter outside the set reads zero even when a contract exists, and a minter
+-- inside the set with no contract aborts.
+test_state_get_minter_allowance_follows_enabled_set : Script ()
+test_state_get_minter_allowance_follows_enabled_set = script do
+  admin <- allocateParty "allowance-view-admin"
+  strayMinter <- allocateParty "allowance-view-stray-minter"
+  enabledMinter <- allocateParty "allowance-view-enabled-minter"
+  let instrumentId = usdcInstrumentId admin
+  _ <- submit admin $ createCmd CircleStablecoinMinterState with
+    instrumentId
+    minter = strayMinter
+    allowance = 80.0
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner = admin
+    masterMinter = admin
+    blocklister = admin
+    unblocklister = admin
+    pauser = admin
+    metadataUpdater = admin
+    enabledMinters = Set.singleton enabledMinter
+    minterControllers = Map.empty
+    paused = False
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+
+  strayIsMinter <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_IsMinter with
+      actor = admin
+      minter = strayMinter
+  strayIsMinter.isMinter === False
+  strayAllowance <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_GetMinterAllowance with
+      actor = admin
+      minter = strayMinter
+  strayAllowance.allowance === 0.0
+
+  enabledIsMinter <- submit admin $
+    exerciseCmd stateCid CircleStablecoinState_IsMinter with
+      actor = admin
+      minter = enabledMinter
+  enabledIsMinter.isMinter === True
+  submitMustFailWithMessage "Could not find contract with given key"
+    (actAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_GetMinterAllowance with
+      actor = admin
+      minter = enabledMinter
+
+-- | A role party cannot reach the state without the admin's read visibility.
+assertStateNotVisible : ContractId CircleStablecoinState -> Party -> Script ()
+assertStateNotVisible stateCid actor =
+  submitMustFailWithMessage "NotVisible" (actAs actor) $
+    exerciseCmd stateCid CircleStablecoinState_IsPaused with actor
+
+-- | Allowance choices replace keyed state and enforce nonnegative balances.
+test_minter_state_transitions : Script ()
+test_minter_state_transitions = script do
+  admin <- allocateParty "minter-state-admin"
+  minter <- allocateParty "minter-state-minter"
+  let instrumentId = usdcInstrumentId admin
+  cid0 <- submit admin $ createCmd CircleStablecoinMinterState with
+    instrumentId
+    minter
+    allowance = 0.0
+  incrementResult <- submit admin $
+    exerciseCmd cid0 MinterState_IncrementAllowance with delta = 100.0
+  let cid1 = incrementResult.minterStateCid
+  decrementResult <- submit admin $
+    exerciseCmd cid1 MinterState_DecrementAllowance with delta = 50.0
+  let cid2 = decrementResult.minterStateCid
+  configureResult <- submit admin $
+    exerciseCmd cid2 MinterState_ConfigureAllowance with newAllowance = 200.0
+  let cid3 = configureResult.minterStateCid
+  allowanceResult <- submit minter $
+    exerciseCmd cid3 MinterState_GetAllowance with actor = minter
+  allowanceResult.allowance === 200.0
+  submitMustFail admin $
+    exerciseCmd cid3 MinterState_DecrementAllowance with delta = 201.0
+  submitMustFail admin $
+    exerciseCmd cid3 MinterState_ConfigureAllowance with newAllowance = -1.0
+  Some (_, keyedState) <-
+    queryByKey @CircleStablecoinMinterState admin (instrumentId, minter)
+  keyedState.allowance === 200.0
+  -- Replacement should leave one active match in our controlled flow; this is
+  -- not a test of global Canton key uniqueness.
+  allMinterStates <-
+    queryAllByKey @CircleStablecoinMinterState admin (instrumentId, minter)
+  map fst allMinterStates === [cid3]
+  submit admin $ archiveCmd cid3
+  None <- queryContractId minter cid3
+  noMinterStates <-
+    queryAllByKey @CircleStablecoinMinterState admin (instrumentId, minter)
+  noMinterStates === []
+  pure ()
+
+-- | Supply retries resolve the current keyed CID after stale-CID contention.
+test_total_supply_transitions : Script ()
+test_total_supply_transitions = script do
+  admin <- allocateParty "total-supply-admin"
+  reader <- allocateParty "total-supply-reader"
+  let instrumentId = usdcInstrumentId admin
+  cid0 <- submit admin $ createCmd CircleStablecoinTotalSupply with
+    instrumentId
+    amount = 0.0
+    supplyMonitors = []
+  incrementResult1 <- submit admin $
+    exerciseCmd cid0 TotalSupply_Increment with delta = 100.0
+  let cid1 = incrementResult1.totalSupplyCid
+  submitMustFail admin $
+    exerciseCmd cid0 TotalSupply_Increment with delta = 10.0
+  Some (currentCid, currentSupply) <-
+    queryByKey @CircleStablecoinTotalSupply admin instrumentId
+  currentCid === cid1
+  currentSupply.amount === 100.0
+  incrementResult2 <- submit admin $
+    exerciseCmd currentCid TotalSupply_Increment with delta = 10.0
+  let cid2 = incrementResult2.totalSupplyCid
+  decrementResult <- submit admin $
+    exerciseCmd cid2 TotalSupply_Decrement with delta = 30.0
+  let cid3 = decrementResult.totalSupplyCid
+  getResult <- submit (actAs reader <> readAs admin) $
+    exerciseCmd cid3 TotalSupply_Get with actor = reader
+  getResult.amount === 80.0
+  submitMustFail admin $
+    exerciseCmd cid3 TotalSupply_Decrement with delta = 100.0
+  submitMustFail admin $
+    exerciseCmd cid3 TotalSupply_Increment with delta = 0.0
+  Some (finalCid, keyedSupply) <-
+    queryByKey @CircleStablecoinTotalSupply admin instrumentId
+  finalCid === cid3
+  keyedSupply.amount === 80.0
+  -- This validates normal replacement behavior, not ledger-enforced
+  -- uniqueness for LF 2.3 keys.
+  allSupplyStates <- queryAllByKey @CircleStablecoinTotalSupply admin instrumentId
+  map fst allSupplyStates === [cid3]

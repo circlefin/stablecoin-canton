@@ -1,0 +1,326 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Package wiring and common ABI-shape tests.
+module Circle.Stablecoin.Test.Common where
+
+import DA.Assert ((===))
+import DA.Set qualified as Set
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import Daml.Script
+
+import DA.Map qualified as Map
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Instrument.MovementEvents (movementObservers)
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Instrument.TransferEventEmitter
+import Circle.Stablecoin.Common.Types
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.TokenStandard.Utils (
+    receiverMetaKey,
+    senderMetaKey,
+    txKindMetaKey,
+  )
+import Splice.Api.Token.MetadataV1 (
+    ExtraArgs(..),
+    Metadata(..),
+    emptyChoiceContext,
+    emptyMetadata,
+  )
+
+-- | Construct the USDC runtime instrument used by this test package.
+usdcInstrumentId : Party -> HoldingV2.InstrumentId
+usdcInstrumentId admin = HoldingV2.InstrumentId with admin; id = "USDC"
+
+-- | Empty CIP-0112 metadata used by the USDC test instance.
+usdcMetadata : Metadata
+usdcMetadata = emptyMetadata
+
+emptyExtraArgs : ExtraArgs
+emptyExtraArgs = ExtraArgs with
+  context = emptyChoiceContext
+  meta = usdcMetadata
+
+commandExtraArgs : Text -> ExtraArgs
+commandExtraArgs commandId = ExtraArgs with
+  context = emptyChoiceContext
+  meta = Metadata with
+    values = TextMap.singleton "circle-command-id" commandId
+
+-- | Create a `CircleStablecoinBlocklist` for the instrument seeded with
+-- `entries`.
+bootstrapBlocklist :
+  Party ->
+  HoldingV2.InstrumentId ->
+  Set.Set Party ->
+  Script (ContractId CircleStablecoinBlocklist)
+bootstrapBlocklist admin instrumentId entries =
+  submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries
+
+bootstrapEmptyBlocklist :
+  Party ->
+  HoldingV2.InstrumentId ->
+  Script (ContractId CircleStablecoinBlocklist)
+bootstrapEmptyBlocklist admin instrumentId =
+  bootstrapBlocklist admin instrumentId Set.empty
+
+-- | Boot a `CircleStablecoinState` for tests that need the pause check to
+-- fire, plus a `CircleStablecoinBlocklist` seeded with `blocklistEntries`.
+-- All role parties are set to `admin` since these tests do not exercise
+-- role separation.
+bootstrapState :
+  Party ->
+  HoldingV2.InstrumentId ->
+  Bool ->
+  Set.Set Party ->
+  Script (ContractId CircleStablecoinState)
+bootstrapState admin instrumentId paused blocklistEntries = do
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner = admin
+    masterMinter = admin
+    blocklister = admin
+    unblocklister = admin
+    pauser = admin
+    metadataUpdater = admin
+    enabledMinters = Set.empty
+    minterControllers = Map.empty
+    paused
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  _ <- bootstrapBlocklist admin instrumentId blocklistEntries
+  pure stateCid
+
+-- | Archive the state and recreate it paused, for tests that must set up while
+-- the instrument is live and then pause it. Copies the existing contract so
+-- customised roles and keys survive.
+pauseInstrument :
+  Party -> ContractId CircleStablecoinState -> Script (ContractId CircleStablecoinState)
+pauseInstrument admin stateCid = do
+  Some state <- queryContractId admin stateCid
+  submit admin $ archiveCmd stateCid
+  submit admin $ createCmd state with paused = True
+
+-- | Create the transfer event emitter with one dedicated movement monitor.
+--
+-- Seeding a non-empty list makes every holdings-change flow satisfy the
+-- emitter's observer guard, which aborts any event that omits a monitor.
+-- The monitor hint derives from the admin's, so each admin gets a unique party.
+createMonitoredTransferEventEmitter :
+  Party ->
+  HoldingV2.InstrumentId ->
+  Script (ContractId CircleStablecoinTransferEventEmitter, Party)
+createMonitoredTransferEventEmitter admin instrumentId = do
+  let adminHint = case T.splitOn "::" (partyToText admin) of
+        hint :: _ -> hint
+        [] -> partyToText admin
+  movementMonitor <- allocateParty (adminHint <> "-movement-monitor")
+  emitterCid <- submit admin $ createCmd CircleStablecoinTransferEventEmitter with
+    instrumentId
+    movementMonitors = [movementMonitor]
+  pure (emitterCid, movementMonitor)
+
+-- | Assert a holdings change names exactly the account parties plus the
+-- instrument's current, non-empty movement monitors.
+assertMovementObservers : TransferEventsV2.EventLog_HoldingsChange -> Script ()
+assertMovementObservers event = do
+  Some (_, emitter) <- queryByKey @CircleStablecoinTransferEventEmitter
+    event.admin (usdcInstrumentId event.admin)
+  assertMsg "fixture must seed movement monitors"
+    (not (null emitter.movementMonitors))
+  event.observers === movementObservers emitter event.account
+
+-- | Look up the current `CircleStablecoinBlocklist.entries` by key.
+queryBlocklistEntries :
+  Party -> HoldingV2.InstrumentId -> Script (Set.Set Party)
+queryBlocklistEntries admin instrumentId = do
+  Some (_, blocklist) <-
+    queryByKey @CircleStablecoinBlocklist admin instrumentId
+  pure blocklist.entries
+
+-- | Package loads and the local USDC test helpers use the vendored ABI.
+test_package_wiring : Script ()
+test_package_wiring = do
+  admin <- allocateParty "usdc-admin"
+  let instrument = usdcInstrumentId admin
+  instrument.admin === admin
+  instrument.id === "USDC"
+  usdcMetadata === emptyMetadata
+  pure ()
+
+-- | Role-rotation and signer-key intent payloads remain constructible.
+test_intent_args_shapes : Script ()
+test_intent_args_shapes = script do
+  party <- allocateParty "intent-party"
+  minter <- allocateParty "intent-minter"
+  let newSignerKeys = SignerKeyConfig with
+        keys = ["02abcdef"]
+        threshold = 1
+  let increment = IncrementMinterAllowanceArgs with increment = 1.0
+  let configureMinter = ConfigureMinterArgs with allowance = 3.0
+  let removeMinter = RemoveMinterArgs
+  let configureController = ConfigureControllerArgs with
+        minterController = party
+        minter
+  let removeController = RemoveControllerArgs with minterController = party
+  let pause = PauseArgs
+  let unpause = UnpauseArgs
+  let blocklist = BlocklistArgs with target = party
+  let unblocklist = UnblocklistArgs with target = party
+  let updateMasterMinter =
+        UpdateMasterMinterArgs with newMasterMinter = party; newSignerKeys
+  let updateBlocklister =
+        UpdateBlocklisterArgs with newBlocklister = party; newSignerKeys
+  let updateUnblocklister =
+        UpdateUnblocklisterArgs with newUnblocklister = party; newSignerKeys
+  let updatePauser =
+        UpdatePauserArgs with newPauser = party; newSignerKeys
+  let proposeOwnerTransfer =
+        ProposeOwnerTransferArgs with newOwner = party; newSignerKeys
+  let acceptOwnership = AcceptOwnershipArgs
+  let cancelOwnerTransfer = CancelOwnerTransferArgs
+  let setAuthorizedSignerKey = SetAuthorizedSignerKeyArgs with
+        party
+        keys = newSignerKeys.keys
+        threshold = newSignerKeys.threshold
+  let updateMetadataUpdater =
+        UpdateMetadataUpdaterArgs with newMetadataUpdater = party; newSignerKeys
+  let updateMetadata = UpdateMetadataArgs with
+        newName = "USD Coin"
+        newSymbol = "USDC"
+        newCurrency = "USD"
+  let updateMonitors = UpdateMonitorsArgs with scope = AdminScope; newMonitors = [party]
+  let args : [IntentArgs] =
+        [ increment
+        , configureMinter
+        , removeMinter
+        , configureController
+        , removeController
+        , pause
+        , unpause
+        , blocklist
+        , unblocklist
+        , updateMasterMinter
+        , updateBlocklister
+        , updateUnblocklister
+        , updatePauser
+        , proposeOwnerTransfer
+        , acceptOwnership
+        , cancelOwnerTransfer
+        , setAuthorizedSignerKey
+        , updateMetadataUpdater
+        , updateMetadata
+        , updateMonitors
+        ]
+  length args === 20
+  increment === IncrementMinterAllowanceArgs with increment = 1.0
+  configureMinter === ConfigureMinterArgs with allowance = 3.0
+  removeMinter === RemoveMinterArgs
+  configureController === ConfigureControllerArgs with
+    minterController = party
+    minter
+  removeController === RemoveControllerArgs with minterController = party
+  pause === PauseArgs
+  unpause === UnpauseArgs
+  blocklist === BlocklistArgs with target = party
+  unblocklist === UnblocklistArgs with target = party
+  updateMasterMinter ===
+    UpdateMasterMinterArgs with newMasterMinter = party; newSignerKeys
+  updateBlocklister ===
+    UpdateBlocklisterArgs with newBlocklister = party; newSignerKeys
+  updateUnblocklister ===
+    UpdateUnblocklisterArgs with newUnblocklister = party; newSignerKeys
+  updatePauser === UpdatePauserArgs with newPauser = party; newSignerKeys
+  proposeOwnerTransfer ===
+    ProposeOwnerTransferArgs with newOwner = party; newSignerKeys
+  acceptOwnership === AcceptOwnershipArgs
+  cancelOwnerTransfer === CancelOwnerTransferArgs
+  setAuthorizedSignerKey === SetAuthorizedSignerKeyArgs with
+    party
+    keys = ["02abcdef"]
+    threshold = 1
+  updateMetadataUpdater ===
+    UpdateMetadataUpdaterArgs with newMetadataUpdater = party; newSignerKeys
+  updateMetadata === UpdateMetadataArgs with
+    newName = "USD Coin"
+    newSymbol = "USDC"
+    newCurrency = "USD"
+  updateMonitors === UpdateMonitorsArgs with scope = AdminScope; newMonitors = [party]
+
+-- | Submit expected to fail with an error whose message contains the given
+-- substring. Handles both `FailureStatusError` (Splice's `require'`,
+-- `requireMatchExpected`, `requireUnique`, etc. all surface this way) and
+-- `UnhandledException` (our own `assertMsg` guards). Use for guards that
+-- would otherwise fail for the wrong reason downstream — plain
+-- `submitMustFail` would pass for the wrong reason.
+submitMustFailWithMessage :
+  Show a => Text -> SubmitOptions -> Commands a -> Script ()
+submitMustFailWithMessage needle opts cmds = do
+  result <- trySubmit opts cmds
+  case result of
+    Left err -> do
+      let msg = show err
+      assertMsg
+        ("expected failure message to contain '" <> needle <>
+         "' but got: '" <> msg <> "'")
+        (needle `T.isInfixOf` msg)
+    Right val ->
+      abort ("expected submission to fail, but got: " <> show val)
+
+-- | Submit expected to fail for missing authorization, not for an unrelated
+-- reason such as an undisclosed contract that plain `submitMustFail` would
+-- also accept.
+submitMustFailAuthorization :
+  Show a => SubmitOptions -> Commands a -> Script ()
+submitMustFailAuthorization opts cmds = do
+  result <- trySubmit opts cmds
+  case result of
+    Left (AuthorizationError _) -> pure ()
+    Left err ->
+      abort ("expected an authorization error, but got: " <> show err)
+    Right val ->
+      abort ("expected submission to fail, but got: " <> show val)
+
+-- | Result metadata a completed transfer carries: the tx-history tags win
+-- on a key clash, and the caller's other values are preserved. Models
+-- `tags <> caller` only, so it matches the accept path while that
+-- transfer's own `meta` is empty.
+transferResultMeta : Party -> Party -> Metadata -> Metadata
+transferResultMeta sender receiver caller = Metadata with
+  values =
+    TextMap.fromList
+      [ (txKindMetaKey, "transfer")
+      , (senderMetaKey, partyToText sender)
+      , (receiverMetaKey, partyToText receiver)
+      ] <> caller.values
+
+-- | Result metadata a completed mint carries.
+mintResultMeta : Metadata -> Metadata
+mintResultMeta caller = Metadata with
+  values = TextMap.fromList [(txKindMetaKey, "mint")] <> caller.values
+
+-- | Result metadata a completed burn carries.
+burnResultMeta : Metadata -> Metadata
+burnResultMeta caller = Metadata with
+  values = TextMap.fromList [(txKindMetaKey, "burn")] <> caller.values

@@ -1,0 +1,95 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Per-instrument blocklist keyed by `instrumentId`.
+module Circle.Stablecoin.Instrument.Blocklist where
+
+import DA.Foldable (forA_)
+import DA.Set (Set)
+import DA.Set qualified as Set
+
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+
+-- | Result of any choice that replaces the keyed blocklist.
+data CircleStablecoinBlocklist_UpdateResult =
+  CircleStablecoinBlocklist_UpdateResult with
+    blocklistCid : ContractId CircleStablecoinBlocklist
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinBlocklist_IsBlocklisted`.
+data CircleStablecoinBlocklist_IsBlocklistedResult =
+  CircleStablecoinBlocklist_IsBlocklistedResult with
+    isBlocklisted : Bool
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinBlocklist_AssertNotBlocklisted`.
+-- Empty; present so the choice can return data later.
+data CircleStablecoinBlocklist_AssertNotBlocklistedResult =
+  CircleStablecoinBlocklist_AssertNotBlocklistedResult {}
+  deriving (Eq, Show, Serializable)
+
+-- | Per-instrument set of blocklisted parties.
+template CircleStablecoinBlocklist
+  with
+    instrumentId : HoldingV2.InstrumentId
+    entries : Set Party
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    -- | Reports whether the target party is currently blocklisted.
+    nonconsuming choice CircleStablecoinBlocklist_IsBlocklisted
+      : CircleStablecoinBlocklist_IsBlocklistedResult
+      with
+        actor : Party
+        target : Party
+      controller actor
+      do
+        pure CircleStablecoinBlocklist_IsBlocklistedResult with
+          isBlocklisted = Set.member target entries
+
+    -- | Aborts if any of `targets` is currently blocklisted.
+    nonconsuming choice CircleStablecoinBlocklist_AssertNotBlocklisted
+      : CircleStablecoinBlocklist_AssertNotBlocklistedResult
+      with
+        actor : Party
+        targets : [Party]
+      controller actor
+      do
+        forA_ targets $ \target ->
+          assertMsg (show target <> " is blocklisted")
+            (not (Set.member target entries))
+        pure CircleStablecoinBlocklist_AssertNotBlocklistedResult
+
+    -- | Adds `target` to the blocklist. Idempotent.
+    choice CircleStablecoinBlocklist_Add : CircleStablecoinBlocklist_UpdateResult
+      with
+        target : Party
+      controller instrumentId.admin
+      do
+        blocklistCid <- create this with entries = Set.insert target entries
+        pure CircleStablecoinBlocklist_UpdateResult with blocklistCid
+
+    -- | Removes `target` from the blocklist. Idempotent.
+    choice CircleStablecoinBlocklist_Remove : CircleStablecoinBlocklist_UpdateResult
+      with
+        target : Party
+      controller instrumentId.admin
+      do
+        blocklistCid <- create this with entries = Set.delete target entries
+        pure CircleStablecoinBlocklist_UpdateResult with blocklistCid

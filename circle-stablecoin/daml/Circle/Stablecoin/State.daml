@@ -1,0 +1,1134 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Mutable stablecoin issuer state structure.
+module Circle.Stablecoin.State where
+
+import DA.Action (void, when)
+import DA.Assert (assertWithinDeadline)
+import DA.List (unique)
+import DA.Map (Map)
+import DA.Map qualified as Map
+import DA.Set (Set)
+import DA.Set qualified as Set
+import DA.TextMap qualified as TextMap
+
+import Circle.Stablecoin.Instrument.AdminEventEmitter (
+    CircleStablecoinAdminEventEmitter(..),
+    AdminEvent_AllowedRelayersSet(..),
+    AdminEvent_Blocklisted(..),
+    AdminEvent_ControllerConfigured(..),
+    AdminEvent_ControllerRemoved(..),
+    AdminEvent_MinterAllowanceIncremented(..),
+    AdminEvent_MinterConfigured(..),
+    AdminEvent_MinterRemoved(..),
+    AdminEvent_MetadataUpdated(..),
+    AdminEvent_MonitorsUpdated(..),
+    AdminEvent_OwnerTransferAccepted(..),
+    AdminEvent_OwnerTransferCancelled(..),
+    AdminEvent_OwnerTransferProposed(..),
+    AdminEvent_Paused(..),
+    AdminEvent_RoleRotated(..),
+    AdminEvent_SignerKeySet(..),
+    AdminEvent_Unblocklisted(..),
+    AdminEvent_Unpaused(..),
+    AdminEventEmitter_UpdateMonitors(..),
+  )
+import Circle.Stablecoin.Instrument.Blocklist (
+    CircleStablecoinBlocklist,
+    CircleStablecoinBlocklist_Add(..),
+    CircleStablecoinBlocklist_Remove(..),
+  )
+import Circle.Stablecoin.Common.IntentEncoding (decodeIntentArgs, decodeIntentHeader, payloadSigningDigest)
+import Circle.Stablecoin.Instrument.MinterState (
+    CircleStablecoinMinterState(..),
+    MinterState_ConfigureAllowance(..),
+    MinterState_GetAllowance(..),
+    MinterState_IncrementAllowance(..),
+  )
+import Circle.Stablecoin.Common.SignatureVerifier
+import Circle.Stablecoin.Instrument.TotalSupply (
+    CircleStablecoinTotalSupply(..),
+    TotalSupply_UpdateMonitors(..),
+  )
+import Circle.Stablecoin.Instrument.TransferEventEmitter (
+    CircleStablecoinTransferEventEmitter(..),
+    TransferEventEmitter_UpdateMonitors(..),
+  )
+import Circle.Stablecoin.Common.Types
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (ExtraArgs, Metadata)
+
+-- | Result of `CircleStablecoinState_IsPaused`.
+data CircleStablecoinState_IsPausedResult = CircleStablecoinState_IsPausedResult with
+    paused : Bool
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetOwner`.
+data CircleStablecoinState_GetOwnerResult = CircleStablecoinState_GetOwnerResult with
+    owner : Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetPendingOwner`.
+data CircleStablecoinState_GetPendingOwnerResult =
+  CircleStablecoinState_GetPendingOwnerResult with
+    pendingOwner : Optional Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetMasterMinter`.
+data CircleStablecoinState_GetMasterMinterResult =
+  CircleStablecoinState_GetMasterMinterResult with
+    masterMinter : Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetBlocklister`.
+data CircleStablecoinState_GetBlocklisterResult =
+  CircleStablecoinState_GetBlocklisterResult with
+    blocklister : Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetUnblocklister`.
+data CircleStablecoinState_GetUnblocklisterResult =
+  CircleStablecoinState_GetUnblocklisterResult with
+    unblocklister : Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetPauser`.
+data CircleStablecoinState_GetPauserResult = CircleStablecoinState_GetPauserResult with
+    pauser : Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetAdmin`.
+data CircleStablecoinState_GetAdminResult = CircleStablecoinState_GetAdminResult with
+    admin : Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetMetadata`.
+data CircleStablecoinState_GetMetadataResult =
+  CircleStablecoinState_GetMetadataResult with
+    metadata : Metadata
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetMetadataUpdater`.
+data CircleStablecoinState_GetMetadataUpdaterResult =
+  CircleStablecoinState_GetMetadataUpdaterResult with
+    metadataUpdater : Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetMinterForController`.
+data CircleStablecoinState_GetMinterForControllerResult =
+  CircleStablecoinState_GetMinterForControllerResult with
+    minter : Optional Party
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_IsMinter`.
+data CircleStablecoinState_IsMinterResult = CircleStablecoinState_IsMinterResult with
+    isMinter : Bool
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_GetMinterAllowance`.
+data CircleStablecoinState_GetMinterAllowanceResult =
+  CircleStablecoinState_GetMinterAllowanceResult with
+    allowance : Decimal
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleStablecoinState_ExerciseChoiceFromIntent`.
+data CircleStablecoinState_ExerciseChoiceFromIntentResult =
+  CircleStablecoinState_ExerciseChoiceFromIntentResult with
+    stateCid : ContractId CircleStablecoinState
+  deriving (Eq, Show, Serializable)
+
+-- | Keyed singleton contract holding the stablecoin's mutable issuer state:
+-- role assignments, the `paused` compliance flag, token metadata, and the
+-- intent-flow bookkeeping (per-party signer keys and nonces, and the set of
+-- parties permitted to relay intents). The blocklist lives on the sibling
+-- `CircleStablecoinBlocklist` template.
+template CircleStablecoinState
+  with
+    instrumentId : HoldingV2.InstrumentId
+    owner : Party
+    masterMinter : Party
+    blocklister : Party
+    unblocklister : Party
+    pauser : Party
+    metadataUpdater : Party
+    minterControllers : Map Party Party
+    enabledMinters : Set Party
+    paused : Bool
+    metadata : Metadata
+    authorizedSignerKeys : Map Party SignerKeyConfig
+    authorizedSignerNonces : Map Party Int
+    allowedRelayers : Set Party
+    pendingOwnerTransfer : Optional Party
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    -- | Reports whether the stablecoin is currently paused.
+    nonconsuming choice CircleStablecoinState_IsPaused
+      : CircleStablecoinState_IsPausedResult
+      with
+        actor : Party
+      controller actor
+      do pure CircleStablecoinState_IsPausedResult with paused
+
+    -- | Returns the party assigned to the owner role.
+    nonconsuming choice CircleStablecoinState_GetOwner
+      : CircleStablecoinState_GetOwnerResult
+      with
+        actor : Party
+      controller actor
+      do pure CircleStablecoinState_GetOwnerResult with owner
+
+    -- | Returns the pending owner party, if an owner transfer is in progress.
+    nonconsuming choice CircleStablecoinState_GetPendingOwner
+      : CircleStablecoinState_GetPendingOwnerResult
+      with
+        actor : Party
+      controller actor
+      do
+        pure CircleStablecoinState_GetPendingOwnerResult with
+          pendingOwner = pendingOwnerTransfer
+
+    -- | Returns the party assigned to the master-minter role.
+    nonconsuming choice CircleStablecoinState_GetMasterMinter
+      : CircleStablecoinState_GetMasterMinterResult
+      with
+        actor : Party
+      controller actor
+      do pure CircleStablecoinState_GetMasterMinterResult with masterMinter
+
+    -- | Returns the party assigned to the blocklister role.
+    nonconsuming choice CircleStablecoinState_GetBlocklister
+      : CircleStablecoinState_GetBlocklisterResult
+      with
+        actor : Party
+      controller actor
+      do pure CircleStablecoinState_GetBlocklisterResult with blocklister
+
+    -- | Returns the party assigned to the unblocklister role.
+    nonconsuming choice CircleStablecoinState_GetUnblocklister
+      : CircleStablecoinState_GetUnblocklisterResult
+      with
+        actor : Party
+      controller actor
+      do
+        pure CircleStablecoinState_GetUnblocklisterResult with unblocklister
+
+    -- | Returns the party assigned to the pauser role.
+    nonconsuming choice CircleStablecoinState_GetPauser
+      : CircleStablecoinState_GetPauserResult
+      with
+        actor : Party
+      controller actor
+      do pure CircleStablecoinState_GetPauserResult with pauser
+
+    -- | Returns the instrument's admin party.
+    nonconsuming choice CircleStablecoinState_GetAdmin
+      : CircleStablecoinState_GetAdminResult
+      with
+        actor : Party
+      controller actor
+      do
+        pure CircleStablecoinState_GetAdminResult with admin = instrumentId.admin
+
+    -- | Returns the stablecoin's token metadata.
+    nonconsuming choice CircleStablecoinState_GetMetadata
+      : CircleStablecoinState_GetMetadataResult
+      with
+        actor : Party
+      controller actor
+      do pure CircleStablecoinState_GetMetadataResult with metadata
+
+    -- | Returns the party assigned to the metadata-updater role.
+    nonconsuming choice CircleStablecoinState_GetMetadataUpdater
+      : CircleStablecoinState_GetMetadataUpdaterResult
+      with
+        actor : Party
+      controller actor
+      do
+        pure CircleStablecoinState_GetMetadataUpdaterResult with metadataUpdater
+
+    -- | Returns the minter bound to a controller, if one is configured.
+    nonconsuming choice CircleStablecoinState_GetMinterForController
+      : CircleStablecoinState_GetMinterForControllerResult
+      with
+        actor : Party
+        minterController : Party
+      controller actor
+      do
+        pure CircleStablecoinState_GetMinterForControllerResult with
+          minter = Map.lookup minterController minterControllers
+
+    -- | Reports whether the minter is enabled.
+    nonconsuming choice CircleStablecoinState_IsMinter
+      : CircleStablecoinState_IsMinterResult
+      with
+        actor : Party
+        minter : Party
+      controller actor
+      do
+        pure CircleStablecoinState_IsMinterResult with
+          isMinter = Set.member minter enabledMinters
+
+    -- | Returns the minter's allowance, or zero if the minter is not enabled.
+    --
+    -- Aborts for an enabled minter whose state contract is absent or not
+    -- visible to the submitter, rather than reporting zero. A submitter that
+    -- is not a stakeholder on that contract must disclose it.
+    nonconsuming choice CircleStablecoinState_GetMinterAllowance
+      : CircleStablecoinState_GetMinterAllowanceResult
+      with
+        actor : Party
+        minter : Party
+      controller actor
+      do
+        allowance <- if Set.member minter enabledMinters
+          then do
+            (minterStateCid, _) <-
+              fetchByKey @CircleStablecoinMinterState (instrumentId, minter)
+            result <- exercise minterStateCid MinterState_GetAllowance with actor
+            pure result.allowance
+          else pure 0.0
+        pure CircleStablecoinState_GetMinterAllowanceResult with allowance
+
+    -- | Decodes an off-chain-signed intent payload and performs the state update it
+    -- describes.
+    --
+    -- Verifies (in order): the relayer is in `allowedRelayers`, the payload
+    -- envelope decodes, the signatures verify against the actor's registered
+    -- signer keys over the payload as received, the arguments decode, the
+    -- payload names this instrument, the intent has not expired, the actor
+    -- holds the role authorized for the intent variant, and the submitted
+    -- nonce matches the actor's expected nonce. On success,
+    -- dispatches to the per-intent applier via `dispatchIntent` and bumps the
+    -- actor's nonce. Any check failure aborts the whole transaction — no state
+    -- change and the actor's nonce is preserved.
+    --
+    -- The actor, intent variant, expiry and nonce all arrive inside `payload`
+    -- rather than as separate arguments, which is what lets an off-ledger
+    -- encoder produce bytes that decode to the intended intent instead of
+    -- having to reproduce this encoder byte for byte.
+    --
+    --   * `relayer` — the party submitting the Canton transaction. It must be
+    --     in `allowedRelayers`, but carries no authority of its own; the
+    --     pre-authorized signatures are the authorization.
+    --     Being neither signatory nor observer here, it has to submit with the
+    --     state contract, the admin event emitter, and any other contract the
+    --     intent's applier resolves by key disclosed (see
+    --     `docs/intent-payload.md`).
+    --   * `payload` — the signed intent envelope, lowercase hex with no `0x`
+    --     prefix. Wire format in `docs/intent-payload.md`.
+    --   * `signatures` — `(keyIndex, signature)` pairs in strictly ascending
+    --     key-index order, produced by the actor's authorized signer(s).
+    --   * `extraArgs`: caller-provided metadata. It is not part of the signed
+    --     payload and does not affect intent dispatch.
+    --
+    -- Returns a result carrying the contract ID of the new state contract,
+    -- which holds the bumped nonce and any state changes applied by the
+    -- intent's applier.
+    choice CircleStablecoinState_ExerciseChoiceFromIntent :
+      CircleStablecoinState_ExerciseChoiceFromIntentResult
+      with
+        relayer : Party
+        payload : BytesHex
+        signatures : [SignerSignature]
+        extraArgs : ExtraArgs
+      controller relayer
+      do
+        -- Only an allowed relayer can exercise this choice.
+        assertMsg "relayer is not permitted" (Set.member relayer allowedRelayers)
+        -- Only the envelope is decoded here. The arguments are variable
+        -- length and caller-controlled, so they are decoded after the
+        -- signature check.
+        (header, argsReader) <- case decodeIntentHeader payload of
+          Right value -> pure value
+          Left err -> abort ("intent payload rejected: " <> err)
+        -- Authenticate before anything else is checked, so the remaining
+        -- assertions and their distinct messages only ever run on input a
+        -- registered signer authorized. Verified over the bytes as received
+        -- rather than a re-encoding, so what was signed determines the action.
+        signerConfig <- case Map.lookup header.actor authorizedSignerKeys of
+          Some value -> pure value
+          None -> abort "actor has no registered signer keys"
+        assertMsg "intent signature verification failed"
+          (verifySignatures
+            signerConfig
+            (payloadSigningDigest payload)
+            signatures)
+        args <- case decodeIntentArgs argsReader of
+          Right value -> pure value
+          Left err -> abort ("intent payload rejected: " <> err)
+        -- The instrument arrives inside the payload, so it has to be checked
+        -- against this contract. The earlier shape read it off the contract and
+        -- got this for free; without the check a payload signed for one
+        -- instrument could be replayed against another.
+        assertMsg "intent is for a different instrument"
+          (header.instrumentAdmin == instrumentId.admin
+            && header.instrumentId == instrumentId.id)
+        assertWithinDeadline "intent.expiresAt" header.expiresAt
+        assertMsg "actor has the wrong role for the intent"
+          (isAuthorizedIntentActor this header.actor args)
+        expectedNonce <- case Map.lookup header.actor authorizedSignerNonces of
+          Some value -> pure value
+          None -> abort "actor has no registered nonce"
+        assertMsg "intent nonce does not match" (header.nonce == expectedNonce)
+        stateCid <- dispatchIntent this header.actor header.nonce args
+        pure CircleStablecoinState_ExerciseChoiceFromIntentResult with stateCid
+
+-- | Reports whether the given actor holds the role authorized to submit
+-- the given intent variant, based on the role assignments currently
+-- recorded in the state contract.
+--
+--   * `state` — the current state contract, containing role assignments.
+--   * `actor` — the party attempting to submit the intent.
+--   * `args` — the intent variant being submitted.
+--
+-- Returns `True` if `actor` matches the role required for `args`,
+-- `False` otherwise.
+isAuthorizedIntentActor :
+  CircleStablecoinState ->
+  Party ->
+  IntentArgs ->
+  Bool
+isAuthorizedIntentActor state actor args =
+  case args of
+    IncrementMinterAllowanceArgs _ -> Map.member actor state.minterControllers
+    ConfigureMinterArgs _ -> Map.member actor state.minterControllers
+    RemoveMinterArgs -> Map.member actor state.minterControllers
+    ConfigureControllerArgs _ _ -> actor == state.masterMinter
+    RemoveControllerArgs _ -> actor == state.masterMinter
+    PauseArgs -> actor == state.pauser
+    UnpauseArgs -> actor == state.pauser
+    BlocklistArgs _ -> actor == state.blocklister
+    UnblocklistArgs _ -> actor == state.unblocklister
+    UpdateMasterMinterArgs _ _ -> actor == state.owner
+    UpdateBlocklisterArgs _ _ -> actor == state.owner
+    UpdateUnblocklisterArgs _ _ -> actor == state.owner
+    UpdatePauserArgs _ _ -> actor == state.owner
+    ProposeOwnerTransferArgs _ _ -> actor == state.owner
+    AcceptOwnershipArgs -> state.pendingOwnerTransfer == Some actor
+    CancelOwnerTransferArgs -> case state.pendingOwnerTransfer of
+      Some proposedOwner -> actor == state.owner || actor == proposedOwner
+      None -> False
+    SetAuthorizedSignerKeyArgs {} -> actor == state.owner
+    UpdateMetadataUpdaterArgs _ _ -> actor == state.owner
+    UpdateMetadataArgs {} -> actor == state.metadataUpdater
+    UpdateMonitorsArgs _ _ -> actor == state.owner
+    UpdateAllowedRelayersArgs _ -> actor == state.owner
+
+-- | Increments the given actor's nonce in the state's signer-nonce map.
+--
+-- Returns the state with `authorizedSignerNonces` updated for the actor;
+-- all other fields carry over unchanged. Called once per successful intent
+-- exercise to consume the caller's nonce.
+--
+--   * `state` — the current state contract's data.
+--   * `actor` — the party whose nonce is being advanced.
+--   * `nonce` — the current nonce value; the map entry is set to `nonce + 1`.
+--
+-- Returns the updated state value (not a ledger action — no contract is
+-- created here; the caller passes the result to a per-intent applier).
+bumpNonce :
+  CircleStablecoinState -> Party -> Int -> CircleStablecoinState
+bumpNonce state actor nonce =
+  state with
+    authorizedSignerNonces =
+      Map.insert actor (nonce + 1) state.authorizedSignerNonces
+
+-- | Applies the intended state change.
+--
+-- Bumps the actor's nonce via `bumpNonce`, then delegates to the per-intent
+-- applier for the given variant.
+--
+--   * `state` — the current state contract (before the nonce bump).
+--   * `actor` — the party whose intent is being dispatched.
+--   * `nonce` — the actor's current nonce; will be advanced to `nonce + 1`
+--     on the new state contract via `bumpNonce`.
+--   * `args` — the intent variant being dispatched.
+--
+-- Returns a ledger action that produces the new state contract's ID.
+dispatchIntent :
+  CircleStablecoinState ->
+  Party ->
+  Int ->
+  IntentArgs ->
+  Update (ContractId CircleStablecoinState)
+dispatchIntent state actor nonce args =
+  let base = bumpNonce state actor nonce
+  in case args of
+    PauseArgs -> applyPause base actor
+    UnpauseArgs -> applyUnpause base actor
+    BlocklistArgs target -> applyBlocklist base actor target
+    UnblocklistArgs target -> applyUnblocklist base actor target
+    IncrementMinterAllowanceArgs increment ->
+      applyIncrementMinterAllowance base actor increment
+    ConfigureMinterArgs allowance ->
+      applyConfigureMinter base actor allowance
+    RemoveMinterArgs -> applyRemoveMinter base actor
+    ProposeOwnerTransferArgs newOwner newSignerKeys ->
+      applyProposeOwnerTransfer base actor newOwner newSignerKeys
+    AcceptOwnershipArgs -> applyAcceptOwnership base actor
+    CancelOwnerTransferArgs -> applyCancelOwnerTransfer base actor
+    UpdateMasterMinterArgs newMasterMinter newSignerKeys ->
+      applyUpdateMasterMinter base newMasterMinter newSignerKeys
+    UpdatePauserArgs newPauser newSignerKeys ->
+      applyUpdatePauser base newPauser newSignerKeys
+    UpdateBlocklisterArgs newBlocklister newSignerKeys ->
+      applyUpdateBlocklister base newBlocklister newSignerKeys
+    UpdateUnblocklisterArgs newUnblocklister newSignerKeys ->
+      applyUpdateUnblocklister base newUnblocklister newSignerKeys
+    UpdateMetadataUpdaterArgs newMetadataUpdater newSignerKeys ->
+      applyUpdateMetadataUpdater base newMetadataUpdater newSignerKeys
+    UpdateMetadataArgs newName newSymbol newCurrency ->
+      applyUpdateMetadata base newName newSymbol newCurrency
+    ConfigureControllerArgs minterController minter ->
+      applyConfigureController base minterController minter
+    RemoveControllerArgs minterController ->
+      applyRemoveController base minterController
+    SetAuthorizedSignerKeyArgs party keys threshold ->
+      applySetAuthorizedSignerKey base party keys threshold
+    UpdateMonitorsArgs scope newMonitors ->
+      applyUpdateMonitors base scope newMonitors
+    UpdateAllowedRelayersArgs newAllowedRelayers ->
+      applyUpdateAllowedRelayers base newAllowedRelayers
+
+-- | Registers, replaces, or restores a party's signer-key configuration.
+--
+-- A configuration that is already present is a semantic no-op: the consuming
+-- state choice still creates a successor contract, but neither signer map nor
+-- the event stream changes. The acting owner's nonce has already advanced.
+-- A new or changed configuration preserves any prior nonce for the target
+-- party; only a genuinely first-time registration initializes it to zero.
+applySetAuthorizedSignerKey :
+  CircleStablecoinState ->
+  Party ->
+  [PublicKeyHex] ->
+  Int ->
+  Update (ContractId CircleStablecoinState)
+applySetAuthorizedSignerKey state party keys threshold = do
+  let config = SignerKeyConfig with keys; threshold
+  assertMsg "signer key configuration is invalid" (isValidSignerKeyConfig config)
+  if case Map.lookup party state.authorizedSignerKeys of
+      Some current -> sameSignerKeyConfig current config
+      None -> False
+    then create state
+    else do
+      let withKeys = state with
+            authorizedSignerKeys =
+              Map.insert party config state.authorizedSignerKeys
+          withNonce =
+            if Map.member party state.authorizedSignerNonces
+              then withKeys
+              else withKeys with
+                authorizedSignerNonces =
+                  Map.insert party 0 state.authorizedSignerNonces
+      cid <- create withNonce
+      void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+        state.instrumentId
+        AdminEvent_SignerKeySet with party; keys; threshold
+      pure cid
+
+-- | Returns whether a signer-key configuration is already registered for a
+-- party. Hex casing is immaterial to key identity, matching verification.
+signerKeyConfigIsRegistered :
+  CircleStablecoinState -> Party -> SignerKeyConfig -> Bool
+signerKeyConfigIsRegistered state party config =
+  case Map.lookup party state.authorizedSignerKeys of
+    Some current -> sameSignerKeyConfig current config
+    None -> False
+
+-- | Registers or replaces a signer-key configuration without changing any
+-- nonce already assigned to that party. A first registration starts at zero.
+upsertSignerKeyConfig :
+  CircleStablecoinState -> Party -> SignerKeyConfig -> CircleStablecoinState
+upsertSignerKeyConfig state party config =
+  if signerKeyConfigIsRegistered state party config
+    then state
+    else
+      let withKeys = state with
+            authorizedSignerKeys =
+              Map.insert party config state.authorizedSignerKeys
+      in if Map.member party state.authorizedSignerNonces
+          then withKeys
+          else withKeys with
+            authorizedSignerNonces =
+              Map.insert party 0 state.authorizedSignerNonces
+
+applyUpdateMasterMinter :
+  CircleStablecoinState -> Party -> SignerKeyConfig ->
+  Update (ContractId CircleStablecoinState)
+applyUpdateMasterMinter state newMasterMinter newSignerKeys = do
+  assertMsg "signer key configuration is invalid" (isValidSignerKeyConfig newSignerKeys)
+  let oldMasterMinter = state.masterMinter
+      nextState = garbageCollectSignerKey oldMasterMinter $
+        (upsertSignerKeyConfig state newMasterMinter newSignerKeys) with
+          masterMinter = newMasterMinter
+  applyRoleRotation nextState "masterMinter" oldMasterMinter newMasterMinter
+
+applyUpdatePauser :
+  CircleStablecoinState -> Party -> SignerKeyConfig ->
+  Update (ContractId CircleStablecoinState)
+applyUpdatePauser state newPauser newSignerKeys = do
+  assertMsg "signer key configuration is invalid" (isValidSignerKeyConfig newSignerKeys)
+  let oldPauser = state.pauser
+      nextState = garbageCollectSignerKey oldPauser $
+        (upsertSignerKeyConfig state newPauser newSignerKeys) with
+          pauser = newPauser
+  applyRoleRotation nextState "pauser" oldPauser newPauser
+
+applyUpdateBlocklister :
+  CircleStablecoinState -> Party -> SignerKeyConfig ->
+  Update (ContractId CircleStablecoinState)
+applyUpdateBlocklister state newBlocklister newSignerKeys = do
+  assertMsg "signer key configuration is invalid" (isValidSignerKeyConfig newSignerKeys)
+  let oldBlocklister = state.blocklister
+      nextState = garbageCollectSignerKey oldBlocklister $
+        (upsertSignerKeyConfig state newBlocklister newSignerKeys) with
+          blocklister = newBlocklister
+  applyRoleRotation nextState "blocklister" oldBlocklister newBlocklister
+
+-- | Reassigns `unblocklister` independently of `blocklister`. Registers the
+-- incoming party's signer keys with SetAuthorizedSignerKey upsert semantics
+-- and garbage-collects the outgoing party's key entry only when it holds no
+-- remaining role. Nonce history is preserved.
+applyUpdateUnblocklister :
+  CircleStablecoinState -> Party -> SignerKeyConfig ->
+  Update (ContractId CircleStablecoinState)
+applyUpdateUnblocklister state newUnblocklister newSignerKeys = do
+  assertMsg "signer key configuration is invalid" (isValidSignerKeyConfig newSignerKeys)
+  let oldUnblocklister = state.unblocklister
+      nextState = garbageCollectSignerKey oldUnblocklister $
+        (upsertSignerKeyConfig state newUnblocklister newSignerKeys) with
+          unblocklister = newUnblocklister
+  applyRoleRotation nextState "unblocklister" oldUnblocklister newUnblocklister
+
+-- | Reassigns `metadataUpdater` independently of other admin roles. Registers
+-- the incoming party's signer keys with SetAuthorizedSignerKey upsert semantics
+-- and garbage-collects the outgoing party's key entry only when it holds no
+-- remaining role. Nonce history is preserved.
+applyUpdateMetadataUpdater :
+  CircleStablecoinState -> Party -> SignerKeyConfig ->
+  Update (ContractId CircleStablecoinState)
+applyUpdateMetadataUpdater state newMetadataUpdater newSignerKeys = do
+  assertMsg "signer key configuration is invalid" (isValidSignerKeyConfig newSignerKeys)
+  let oldMetadataUpdater = state.metadataUpdater
+      nextState = garbageCollectSignerKey oldMetadataUpdater $
+        (upsertSignerKeyConfig state newMetadataUpdater newSignerKeys) with
+          metadataUpdater = newMetadataUpdater
+  applyRoleRotation nextState "metadataUpdater" oldMetadataUpdater newMetadataUpdater
+
+-- | Commits the state transition and its externally visible role event in one
+-- transaction, so a missing emitter rolls the role and signer update back.
+applyRoleRotation :
+  CircleStablecoinState -> Text -> Party -> Party ->
+  Update (ContractId CircleStablecoinState)
+applyRoleRotation state role oldParty newParty = do
+  cid <- create state
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_RoleRotated with role; oldParty; newParty
+  pure cid
+
+-- | Sets `paused = True` on the given state and creates the resulting
+-- state contract. Emits `AdminEvent_Paused` on the instrument's admin
+-- event emitter so configured monitors observe the pause.
+--
+-- Idempotent: pausing an already-paused state produces a new state
+-- contract with the same `paused = True`. All other fields of the state
+-- carry over unchanged.
+--
+--   * `state` — the current state contract's data.
+--   * `pauser` — the party whose intent triggered the pause; recorded on
+--     the emitted event.
+--
+-- Returns a ledger action that produces the new state contract's ID.
+applyPause :
+  CircleStablecoinState ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyPause state pauser = do
+  cid <- create state with paused = True
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_Paused with pauser
+  pure cid
+
+-- | Sets `paused = False` on the given state and creates the resulting
+-- state contract. Emits `AdminEvent_Unpaused` on the instrument's admin
+-- event emitter so configured monitors observe the unpause.
+--
+-- Idempotent: unpausing an already-unpaused state produces a new state
+-- contract with the same `paused = False`. All other fields of the state
+-- carry over unchanged.
+--
+--   * `state` — the current state contract's data.
+--   * `pauser` — the party whose intent triggered the unpause; recorded
+--     on the emitted event.
+--
+-- Returns a ledger action that produces the new state contract's ID.
+applyUnpause :
+  CircleStablecoinState ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyUnpause state pauser = do
+  cid <- create state with paused = False
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_Unpaused with pauser
+  pure cid
+
+-- | Inserts `target` into the sibling `CircleStablecoinBlocklist`
+-- contract, creates the successor state contract, and emits
+-- `AdminEvent_Blocklisted`. Idempotent: blocklisting an already-listed
+-- party still produces successor state and blocklist contracts.
+applyBlocklist :
+  CircleStablecoinState ->
+  Party ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyBlocklist state blocklister target = do
+  cid <- create state
+  void $ exerciseByKey @CircleStablecoinBlocklist state.instrumentId
+    CircleStablecoinBlocklist_Add with target
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_Blocklisted with target; blocklister
+  pure cid
+
+-- | Removes `target` from the sibling `CircleStablecoinBlocklist`
+-- contract, creates the successor state contract, and emits
+-- `AdminEvent_Unblocklisted`. Idempotent: unblocklisting a party that is
+-- not on the blocklist still produces successor state and blocklist
+-- contracts.
+applyUnblocklist :
+  CircleStablecoinState ->
+  Party ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyUnblocklist state unblocklister target = do
+  cid <- create state
+  void $ exerciseByKey @CircleStablecoinBlocklist state.instrumentId
+    CircleStablecoinBlocklist_Remove with target
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_Unblocklisted with target; unblocklister
+  pure cid
+
+-- | Inserts or replaces a controller-to-minter binding.
+--
+-- Controller configuration is deliberately independent from minter
+-- enablement. It updates only the issuer state's binding map and never creates,
+-- replaces, or archives the keyed minter state for either the old or new
+-- minter. The nonce update is already present on `state` when this applier is
+-- called, and the binding, successor state, and event are committed atomically.
+--
+--   * `state` — issuer state after the master minter's nonce was advanced.
+--   * `minterController` — controller whose binding is inserted or replaced.
+--   * `minter` — minter the controller will manage.
+--
+-- Returns the successor issuer-state contract ID.
+applyConfigureController :
+  CircleStablecoinState ->
+  Party ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyConfigureController state minterController minter = do
+  cid <- create state with
+    minterControllers =
+      Map.insert minterController minter state.minterControllers
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_ControllerConfigured with minterController; minter
+  pure cid
+
+-- | Tests whether a party still holds an intent-authorizing role or is the
+-- pending owner of an in-flight transfer. Key GC runs on post-transition
+-- state, so accept and cancel clear the pending owner before cleanup, while
+-- unrelated role transitions preserve the keys needed to accept.
+partyHoldsAnyRole : Party -> CircleStablecoinState -> Bool
+partyHoldsAnyRole party state =
+  party == state.owner
+    || party == state.masterMinter
+    || party == state.blocklister
+    || party == state.unblocklister
+    || party == state.pauser
+    || party == state.metadataUpdater
+    || Map.member party state.minterControllers
+    || state.pendingOwnerTransfer == Some party
+
+-- | Removes only the reusable signer-key entry for a party that has left all
+-- roles. Nonces intentionally remain to prevent replay after a later re-add.
+garbageCollectSignerKey :
+  Party -> CircleStablecoinState -> CircleStablecoinState
+garbageCollectSignerKey party state =
+  if partyHoldsAnyRole party state
+    then state
+    else state with
+      authorizedSignerKeys = Map.delete party state.authorizedSignerKeys
+
+-- | Removes a controller binding without touching minter enablement.
+--
+-- Removing a controller is independent of minter enablement. It deletes only
+-- the issuer state's map entry and never archives or mutates the keyed minter
+-- state for the previously bound minter. The nonce update is already present
+-- on `state` when this applier is called. After the unbind, the shared
+-- key-entry GC rule deletes the outgoing controller's signer keys unless that
+-- party still holds another role; nonce history is always preserved.
+--
+-- Aborts if `minterController` is not currently registered.
+--
+--   * `state` — issuer state after the master minter's nonce was advanced.
+--   * `minterController` — controller whose binding is removed.
+--
+-- Returns the successor issuer-state contract ID.
+applyRemoveController :
+  CircleStablecoinState ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyRemoveController state minterController = do
+  assertMsg "minter controller is not registered"
+    (Map.member minterController state.minterControllers)
+  let nextState =
+        garbageCollectSignerKey minterController $
+          state with
+            minterControllers =
+              Map.delete minterController state.minterControllers
+  cid <- create nextState
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_ControllerRemoved with minterController
+  pure cid
+
+-- | Enables the controller's mapped minter or replaces its absolute allowance.
+--
+-- The controller-to-minter binding and the enabled-minter set live on the
+-- issuer state, while the allowance lives on a separate contract keyed by
+-- `(instrumentId, minter)`. Whether to enable or reconfigure is decided from
+-- `state.enabledMinters`, never from a key lookup: the issuer state is
+-- authenticated by the exercise that reached here, so a submitter cannot
+-- claim an enabled minter's state is absent and get a second contract
+-- created under the same key.
+--
+-- The enable branch still resolves the key with `lookupByKey`, which the
+-- submitter supplies. It refuses to create over a contract it can see, but a
+-- submitter that withholds one can still get a duplicate. Reaching that
+-- state needs a minter state created outside the intent flow, so the guard
+-- is best-effort rather than a uniqueness guarantee.
+--
+-- The admin event is emitted in the same transaction as the allowance and
+-- nonce updates, so any failure rolls every effect back.
+applyConfigureMinter :
+  CircleStablecoinState ->
+  Party ->
+  Decimal ->
+  Update (ContractId CircleStablecoinState)
+applyConfigureMinter state minterController allowance = do
+  assertMsg "cannot configure minter while stablecoin is paused"
+    (not state.paused)
+  assertMsg "minter allowance cannot be negative" (allowance >= 0.0)
+  minter <- case Map.lookup minterController state.minterControllers of
+    Some value -> pure value
+    None -> abort "minter controller has no mapped minter"
+  cid <- create state with
+    enabledMinters = Set.insert minter state.enabledMinters
+  if Set.member minter state.enabledMinters
+    then do
+      (minterStateCid, _) <-
+        fetchByKey @CircleStablecoinMinterState (state.instrumentId, minter)
+      void $ exercise minterStateCid MinterState_ConfigureAllowance with
+        newAllowance = allowance
+    else do
+      existing <-
+        lookupByKey @CircleStablecoinMinterState (state.instrumentId, minter)
+      case existing of
+        Some _ -> abort "minter state exists but minter is not enabled"
+        None ->
+          void $ create CircleStablecoinMinterState with
+            instrumentId = state.instrumentId
+            minter
+            allowance
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_MinterConfigured with
+    minter
+    allowance
+    minterController
+  pure cid
+
+-- | Increases the mapped minter's active allowance.
+--
+-- The stablecoin must be unpaused, the minter must be in
+-- `state.enabledMinters`, and the minter-state choice validates that the
+-- increment is strictly positive. The nonce, issuer state, minter state, and
+-- audit event are committed atomically.
+applyIncrementMinterAllowance :
+  CircleStablecoinState ->
+  Party ->
+  Decimal ->
+  Update (ContractId CircleStablecoinState)
+applyIncrementMinterAllowance state minterController increment = do
+  assertMsg "cannot increment minter allowance while stablecoin is paused"
+    (not state.paused)
+  minter <- case Map.lookup minterController state.minterControllers of
+    Some value -> pure value
+    None -> abort "minter controller has no mapped minter"
+  assertMsg "mapped minter is not enabled"
+    (Set.member minter state.enabledMinters)
+  (minterStateCid, _) <-
+    fetchByKey @CircleStablecoinMinterState (state.instrumentId, minter)
+  cid <- create state
+  incrementResult <-
+    exercise minterStateCid MinterState_IncrementAllowance with
+      delta = increment
+  nextMinterState <- fetch incrementResult.minterStateCid
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_MinterAllowanceIncremented with
+    minter
+    increment
+    newAllowance = nextMinterState.allowance
+    minterController
+  pure cid
+
+-- | Removes the minter assigned to a controller.
+--
+-- Only a registered controller may submit this intent for its mapped minter.
+--
+-- The archive is driven by `state.enabledMinters`, not by a key lookup, so a
+-- submitter cannot suppress it and leave a live minter state behind an
+-- emitted removal event.
+--
+-- If the minter was bound but never enabled, removal succeeds without an
+-- archive and still emits the removal event.
+--
+-- Aborts if the controller has no mapped minter.
+applyRemoveMinter :
+  CircleStablecoinState ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyRemoveMinter state minterController = do
+  minter <- case Map.lookup minterController state.minterControllers of
+    Some value -> pure value
+    None -> abort "minter controller has no mapped minter"
+  cid <- create state with
+    enabledMinters = Set.delete minter state.enabledMinters
+  when (Set.member minter state.enabledMinters) $ do
+    (minterStateCid, _) <-
+      fetchByKey @CircleStablecoinMinterState (state.instrumentId, minter)
+    archive minterStateCid
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_MinterRemoved with
+    minter
+    minterController
+  pure cid
+
+-- | Registers signer keys for a party that has no existing configuration.
+-- Proposals may reuse a semantically identical configuration, but changing a
+-- role holder's keys requires the explicit SetAuthorizedSignerKey intent so a
+-- cancelled transfer cannot silently rotate operational signing authority.
+registerSignerKeys :
+  CircleStablecoinState ->
+  Party ->
+  SignerKeyConfig ->
+  Update (CircleStablecoinState, Bool)
+registerSignerKeys state party config = do
+  assertMsg "invalid signer key configuration" (isValidSignerKeyConfig config)
+  case Map.lookup party state.authorizedSignerKeys of
+    Some current -> do
+      assertMsg "proposed owner already has different signer keys"
+        (sameSignerKeyConfig current config)
+      pure (state, False)
+    None -> do
+      let withKeys = state with
+            authorizedSignerKeys = Map.insert party config state.authorizedSignerKeys
+          nextState = if Map.member party state.authorizedSignerNonces
+            then withKeys
+            else withKeys with
+              authorizedSignerNonces =
+                Map.insert party 0 state.authorizedSignerNonces
+      pure (nextState, True)
+
+applyProposeOwnerTransfer :
+  CircleStablecoinState ->
+  Party ->
+  Party ->
+  SignerKeyConfig ->
+  Update (ContractId CircleStablecoinState)
+applyProposeOwnerTransfer state currentOwner newOwner newSignerKeys = do
+  (registeredState, registeredNewKeys) <-
+    registerSignerKeys state newOwner newSignerKeys
+  let withPendingOwner = registeredState with pendingOwnerTransfer = Some newOwner
+      nextState = case state.pendingOwnerTransfer of
+        Some previousOwner ->
+          garbageCollectSignerKey previousOwner withPendingOwner
+        None -> withPendingOwner
+  cid <- create nextState
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_OwnerTransferProposed with
+      currentOwner
+      proposedOwner = newOwner
+  if registeredNewKeys
+    then void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+      state.instrumentId
+      AdminEvent_SignerKeySet with
+        party = newOwner
+        keys = newSignerKeys.keys
+        threshold = newSignerKeys.threshold
+    else pure ()
+  pure cid
+
+applyAcceptOwnership :
+  CircleStablecoinState ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyAcceptOwnership state newOwner = do
+  assertMsg "actor is not the pending owner"
+    (state.pendingOwnerTransfer == Some newOwner)
+  let oldOwner = state.owner
+      nextState = garbageCollectSignerKey oldOwner
+        (state with owner = newOwner; pendingOwnerTransfer = None)
+  cid <- create nextState
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_OwnerTransferAccepted with oldOwner; newOwner
+  pure cid
+
+applyCancelOwnerTransfer :
+  CircleStablecoinState ->
+  Party ->
+  Update (ContractId CircleStablecoinState)
+applyCancelOwnerTransfer state cancelledBy = do
+  proposedOwner <- case state.pendingOwnerTransfer of
+    Some party -> pure party
+    None -> abort "there is no pending owner transfer"
+  assertMsg "actor cannot cancel owner transfer"
+    (cancelledBy == state.owner || cancelledBy == proposedOwner)
+  let nextState = garbageCollectSignerKey proposedOwner
+        (state with pendingOwnerTransfer = None)
+  cid <- create nextState
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_OwnerTransferCancelled with cancelledBy; proposedOwner
+  pure cid
+
+-- | Replaces the public name, symbol, and currency metadata entries.
+--
+-- Metadata values are preserved exactly as submitted. All other metadata,
+-- including decimals and application-specific entries, carries over unchanged.
+-- The state and nonce update are atomic with the matching admin event.
+applyUpdateMetadata :
+  CircleStablecoinState ->
+  Text ->
+  Text ->
+  Text ->
+  Update (ContractId CircleStablecoinState)
+applyUpdateMetadata state newName newSymbol newCurrency = do
+  assertMsg "metadata name cannot be empty" (newName /= "")
+  assertMsg "metadata symbol cannot be empty" (newSymbol /= "")
+  assertMsg "metadata currency cannot be empty" (newCurrency /= "")
+  let values =
+        TextMap.insert "currency" newCurrency $
+        TextMap.insert "symbol" newSymbol $
+        TextMap.insert "name" newName state.metadata.values
+  cid <- create state with metadata = state.metadata with values
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_MetadataUpdated with newName; newSymbol; newCurrency
+  pure cid
+
+-- | Replaces one monitor list on the carrier that holds it.
+--
+-- Movement lives on the transfer event emitter, supply on the total-supply
+-- singleton, and the admin scopes on the admin event emitter; replacing one
+-- leaves every other list unchanged.
+--
+-- The old list is read from its carrier and `AdminEvent_MonitorsUpdated` is
+-- exercised before the replacement. A duplicate party, `AdminScope`, or a
+-- missing carrier rolls every effect back.
+applyUpdateMonitors :
+  CircleStablecoinState ->
+  MonitorScope ->
+  [Party] ->
+  Update (ContractId CircleStablecoinState)
+applyUpdateMonitors state scope newMonitors = do
+  assertMsg "newMonitors contains duplicates" (unique newMonitors)
+  (adminEmitterCid, adminEmitter) <-
+    fetchByKey @CircleStablecoinAdminEventEmitter state.instrumentId
+  let recordChange oldMonitors =
+        void $ exercise adminEmitterCid AdminEvent_MonitorsUpdated with
+          scope; oldMonitors; newMonitors
+  case scope of
+    MovementScope -> do
+      (transferEmitterCid, transferEmitter) <-
+        fetchByKey @CircleStablecoinTransferEventEmitter state.instrumentId
+      recordChange transferEmitter.movementMonitors
+      void $ exercise transferEmitterCid TransferEventEmitter_UpdateMonitors with
+        newMovementMonitors = newMonitors
+    SupplyScope -> do
+      (totalSupplyCid, totalSupply) <-
+        fetchByKey @CircleStablecoinTotalSupply state.instrumentId
+      recordChange totalSupply.supplyMonitors
+      void $ exercise totalSupplyCid TotalSupply_UpdateMonitors with
+        newSupplyMonitors = newMonitors
+    _ -> do
+      recordChange (adminScopeMonitors scope adminEmitter)
+      void $ exercise adminEmitterCid AdminEventEmitter_UpdateMonitors with
+        scope; newMonitors
+  create state
+
+-- | The current list for a scope carried by the admin event emitter.
+adminScopeMonitors : MonitorScope -> CircleStablecoinAdminEventEmitter -> [Party]
+adminScopeMonitors scope emitter = case scope of
+  AdminScope -> []
+  BlocklistScope -> emitter.blocklistMonitors
+  PauseScope -> emitter.pauseMonitors
+  KeyRotationScope -> emitter.keyRotationMonitors
+  MintConfigScope -> emitter.mintConfigMonitors
+  MovementScope -> []
+  SupplyScope -> []
+
+-- | Replaces the set of parties permitted to relay intents.
+--
+-- The replacement is wholesale. A duplicate party rolls the intent back
+-- rather than being deduped on the way in, matching `applyUpdateMonitors`:
+-- the same input should not be rejected on one party list and quietly
+-- rewritten on another. The new set must be non-empty, because an empty set
+-- makes every future intent unsubmittable, including the one that would
+-- restore it. All other fields carry over unchanged.
+applyUpdateAllowedRelayers :
+  CircleStablecoinState ->
+  [Party] ->
+  Update (ContractId CircleStablecoinState)
+applyUpdateAllowedRelayers state newAllowedRelayers = do
+  assertMsg "newAllowedRelayers contains duplicates" (unique newAllowedRelayers)
+  let allowedRelayers = Set.fromList newAllowedRelayers
+  -- Non-empty is not the same as usable: a set holding only a mistyped,
+  -- unhosted or offboarded party locks out pause, signer-key rotation and
+  -- this intent itself. Recovery is the instrument admin archiving and
+  -- recreating the state contract as its sole signatory.
+  assertMsg "allowedRelayers cannot be empty" (not (Set.null allowedRelayers))
+  cid <- create state with allowedRelayers
+  void $ exerciseByKey @CircleStablecoinAdminEventEmitter
+    state.instrumentId
+    AdminEvent_AllowedRelayersSet with
+      oldAllowedRelayers = Set.toList state.allowedRelayers
+      newAllowedRelayers = Set.toList allowedRelayers
+  pure cid

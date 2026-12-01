@@ -1,0 +1,229 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | `Allocation_Withdraw` tests.
+module Circle.Stablecoin.Test.Allocation.Withdraw where
+
+import DA.Assert ((===))
+import DA.Optional (isNone, isSome)
+import DA.Set qualified as Set
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Test.Allocation.Common
+import Circle.Stablecoin.Test.Common (usdcMetadata)
+import Circle.Stablecoin.Test.TransferFactory.Common (holdingsChangeEvents)
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.TokenStandard.Utils (basicAccount, reasonFromMeta, reasonToMeta, v1HistoryTagAsUnlockV1)
+
+test_allocation_withdraw_happy_path : Script ()
+test_allocation_withdraw_happy_path = script do
+  f <- setupAllocateFixture "withdraw-happy" False
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  authorizerHoldingsBefore <- query @CircleStablecoinHolding f.authorizer
+  case authorizerHoldingsBefore of
+    [(_, h)] -> do
+      isSome h.lock === True
+      h.amount === 10.0
+    _ -> abort "expected exactly one locked backing before Withdraw"
+
+  result <- submitWithdraw f allocationIfaceCid
+  case result.output of
+    AllocationV2.AllocationResult_Withdrawn -> pure ()
+    _ -> abort "expected Withdrawn"
+  result.meta === v1HistoryTagAsUnlockV1 usdcMetadata
+
+  -- Backing archived, fresh unlocked holding produced for authorizer.
+  authorizerHoldingsAfter <- query @CircleStablecoinHolding f.authorizer
+  case authorizerHoldingsAfter of
+    [(freshCid, freshHolding)] -> do
+      isNone freshHolding.lock === True
+      freshHolding.amount === 10.0
+      freshHolding.account === basicAccount f.authorizer
+      TextMap.lookup f.instrumentId.id result.authorizerHoldingCids ===
+        Some [toInterfaceContractId @HoldingV2.Holding freshCid]
+    _ -> abort "expected exactly one fresh unlocked holding"
+
+  -- Allocation archived.
+  None <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  pure ()
+
+-- | Committed allocation cannot be withdrawn before its settlement deadline.
+test_allocation_withdraw_rejects_committed_before_deadline : Script ()
+test_allocation_withdraw_rejects_committed_before_deadline = script do
+  f <- setupAllocateFixture "withdraw-committed-early" False
+  allocationIfaceCid <- setupWithdrawAllocation f
+    ((futureDeadlineSpec f) with committed = True)
+  submitMustFail (actAs f.authorizer <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+
+-- | Committed allocation can be withdrawn once the deadline has passed.
+test_allocation_withdraw_committed_after_deadline : Script ()
+test_allocation_withdraw_committed_after_deadline = script do
+  f <- setupAllocateFixture "withdraw-committed-late" False
+  allocationIfaceCid <- setupWithdrawAllocation f
+    ((defaultSpec f) with
+      committed = True
+      settlementDeadline = Some (addRelTime f.now (seconds 1)))
+  passTime (seconds 2)
+  result <- submitWithdraw f allocationIfaceCid
+  case result.output of
+    AllocationV2.AllocationResult_Withdrawn -> pure ()
+    _ -> abort "expected Withdrawn"
+
+-- | Actors missing the authorizer: reject.
+test_allocation_withdraw_rejects_missing_authorizer : Script ()
+test_allocation_withdraw_rejects_missing_authorizer = script do
+  f <- setupAllocateFixture "withdraw-no-authorizer" False
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  submitMustFail (actAs f.authorizer <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = []
+      extraArgs
+
+-- | Actors set must exactly equal `[authorizer]` — extras alongside the
+-- authorizer are rejected (Splice `checkActors` + `isEqualSetR` semantics).
+test_allocation_withdraw_rejects_authorizer_plus_extras : Script ()
+test_allocation_withdraw_rejects_authorizer_plus_extras = script do
+  f <- setupAllocateFixture "withdraw-authorizer-extras" False
+  extra <- allocateParty "withdraw-authorizer-extras-extra"
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  submitMustFail (actAs f.authorizer <> actAs extra <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer, extra]
+      extraArgs
+
+-- | Instrument paused: reject.
+test_allocation_withdraw_rejects_when_paused : Script ()
+test_allocation_withdraw_rejects_when_paused = script do
+  f <- setupAllocateFixture "withdraw-paused" False
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  pausedDisclosure <- replaceState f Set.empty True
+  submitMustFail (actAs f.authorizer <> disclose pausedDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+
+-- | Withdraw is not blocklist-gated: authorizer can still recover funds.
+test_allocation_withdraw_allows_blocklisted_authorizer : Script ()
+test_allocation_withdraw_allows_blocklisted_authorizer = script do
+  f <- setupAllocateFixture "withdraw-blk-authorizer" False
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  blkDisclosure <- replaceState f (Set.fromList [f.authorizer]) False
+  result <- submit (actAs f.authorizer <> disclose blkDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Withdrawn -> pure ()
+    _ -> abort "expected Withdrawn"
+
+-- | Blocklisted otherside is likewise not a Withdraw gate.
+test_allocation_withdraw_allows_blocklisted_otherside : Script ()
+test_allocation_withdraw_allows_blocklisted_otherside = script do
+  f <- setupAllocateFixture "withdraw-blk-otherside" False
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  blkDisclosure <- replaceState f (Set.fromList [f.executor]) False
+  result <- submit (actAs f.authorizer <> disclose blkDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Withdrawn -> pure ()
+    _ -> abort "expected Withdrawn"
+
+-- | Net-zero allocation (no backing): Withdraw archives the allocation and
+-- returns an empty authorizerHoldingCids surface.
+test_allocation_withdraw_net_zero : Script ()
+test_allocation_withdraw_net_zero = script do
+  f <- setupAllocateFixture "withdraw-net-zero" False
+  let netZeroSpec = (futureDeadlineSpec f) with
+        transferLegSides =
+          [ customLeg "leg-out" AllocationV2.SenderSide (basicAccount f.executor) 5.0 f.instrumentId.id
+          , customLeg "leg-in"  AllocationV2.ReceiverSide (basicAccount f.executor) 5.0 f.instrumentId.id
+          ]
+  result <- submitAllocate f netZeroSpec []
+  allocationIfaceCid <- expectCompleted result
+  withdrawResult <- submitWithdraw f allocationIfaceCid
+  case withdrawResult.output of
+    AllocationV2.AllocationResult_Withdrawn -> pure ()
+    _ -> abort "expected Withdrawn"
+  TextMap.toList withdrawResult.authorizerHoldingCids === []
+  None <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  pure ()
+
+-- | `extraArgs.meta` round-trips onto the `AllocationResult.meta` returned
+-- by Allocation_Withdraw, so callers can correlate the operation with an
+-- off-ledger command id.
+test_allocation_withdraw_forwards_extra_args_meta : Script ()
+test_allocation_withdraw_forwards_extra_args_meta = script do
+  f <- setupAllocateFixture "withdraw-meta" False
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  let commandMeta = Metadata with
+        values = TextMap.fromList [("circle-command-id", "withdraw-command-id")]
+      correlatingExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = commandMeta
+  result <- submit (actAs f.authorizer <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs = correlatingExtraArgs
+  result.meta === v1HistoryTagAsUnlockV1 commandMeta
+
+-- | The unlock event names the withdraw, for the same reason as cancel.
+test_allocation_withdraw_unlock_event_names_the_withdraw : Script ()
+test_allocation_withdraw_unlock_event_names_the_withdraw = script do
+  f <- setupAllocateFixture "withdraw-unlock-reason" False
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  (_, tree) <- submitResultAndTree
+    (actAs f.authorizer <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+  [unlockChange] <- pure (holdingsChangeEvents tree)
+  unlockChange.transferLegSides === []
+  reasonFromMeta unlockChange.extraArgs.meta ===
+    "allocation withdrawn"
+
+-- | As with cancel: the caller's own reason reaches the result, and the
+-- registry's reason reaches the event.
+test_allocation_withdraw_event_reason_survives_caller_reason : Script ()
+test_allocation_withdraw_event_reason_survives_caller_reason = script do
+  f <- setupAllocateFixture "withdraw-caller-reason" False
+  allocationIfaceCid <- setupWithdrawAllocation f (futureDeadlineSpec f)
+  let callerExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = reasonToMeta "returning the backing" (Metadata with
+          values = TextMap.fromList [("circle-command-id", "withdraw-correlation-id")])
+  (result, tree) <- submitResultAndTree
+    (actAs f.authorizer <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs = callerExtraArgs
+  [unlockChange] <- pure (holdingsChangeEvents tree)
+  -- The whole event meta, not just the reason: the caller's metadata is
+  -- not the base, so nothing of theirs can be displaced by ours.
+  unlockChange.extraArgs.meta === reasonToMeta "allocation withdrawn" emptyMetadata
+  reasonFromMeta result.meta === "returning the backing"

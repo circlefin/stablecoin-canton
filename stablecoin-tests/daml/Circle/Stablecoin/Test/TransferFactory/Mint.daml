@@ -1,0 +1,939 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Mint-path tests for CIP-0112 `TransferFactory_Transfer` — the branch
+-- taken when `sender = mintAccount`. Includes factory-surface and
+-- regular-transfer rejection cases that share the same fixtures.
+module Circle.Stablecoin.Test.TransferFactory.Mint where
+
+import DA.Assert ((===))
+import DA.Map qualified as Map
+import DA.Optional (isSome, mapOptional)
+import DA.Set qualified as Set
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Transfer.MintFactory
+import Circle.Stablecoin.Instrument.MinterState
+import Circle.Stablecoin.Holding.Preapproval
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (
+    createMonitoredTransferEventEmitter,
+    emptyExtraArgs,
+    mintResultMeta,
+    submitMustFailWithMessage,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Circle.Stablecoin.Test.TransferFactory.Common
+import Circle.Stablecoin.Instrument.TotalSupply
+import Circle.Stablecoin.Transfer.Factory
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (basicAccount, burnAccount)
+
+-- | Factory ABIs, public fetch, and regular-transfer rejection.
+test_factory_surface_and_non_mint_rejection : Script ()
+test_factory_surface_and_non_mint_rejection = script do
+  admin <- allocateParty "factory-admin"
+  minter <- allocateParty "factory-minter"
+  recipient <- allocateParty "factory-recipient"
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  transferFactoryCid <- submit admin $
+    createCmd CircleStablecoinTransferFactory with instrumentId
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  let transferFactoryInterfaceCid =
+        toInterfaceContractId @TransferInstructionV2.TransferFactory transferFactoryCid
+  -- External controllers receive an explicit disclosure of the admin-only
+  -- factory instead of receiving admin read authority.
+  factoryView <- submit (actAs minter <> disclose transferFactoryDisclosure) $
+    exerciseCmd transferFactoryInterfaceCid
+      TransferInstructionV2.TransferFactory_PublicFetch with actors = [minter]
+  factoryView === TransferInstructionV2.TransferFactoryView with
+    admin
+    meta = usdcMetadata
+
+  let transfer = TransferInstructionV2.Transfer with
+        sender = basicAccount minter
+        receiver = basicAccount recipient
+        amount = 10.0
+        instrumentId
+        requestedAt = now
+        executeBefore = now
+        inputHoldingCids = []
+        meta = usdcMetadata
+  submitMustFail (actAs minter <> disclose transferFactoryDisclosure) $
+    exerciseCmd transferFactoryInterfaceCid
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors = [minter]
+        extraArgs = emptyExtraArgs
+  Some _ <- queryContractId admin transferFactoryCid
+
+  mintFactoryCid <- submit admin $ createCmd CircleMintFactory with instrumentId
+  mintFactoryDisclosure <- requireDisclosure admin mintFactoryCid
+  submitMustFail (actAs minter <> disclose mintFactoryDisclosure) $
+    exerciseCmd mintFactoryCid CircleMintFactory_Mint with
+      minter
+      recipient
+      amount = 10.0
+      requestedAt = now
+      executeBefore = addRelTime now (seconds 60)
+      extraArgs = emptyExtraArgs
+  submitMustFail (actAs minter <> disclose mintFactoryDisclosure) $
+    exerciseCmd mintFactoryCid CircleMintFactory_Burn with
+      minter
+      holdingCids = []
+      amount = 10.0
+      requestedAt = now
+      executeBefore = addRelTime now (seconds 60)
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId admin mintFactoryCid
+  pure ()
+
+-- | Empty inputs and custody accounts are rejected for regular transfers.
+test_transfer_factory_regular_transfer_rejects_empty_inputs_and_custody : Script ()
+test_transfer_factory_regular_transfer_rejects_empty_inputs_and_custody = script do
+  admin <- allocateParty "regular-transfer-admin"
+  sender <- allocateParty "regular-transfer-sender"
+  receiver <- allocateParty "regular-transfer-receiver"
+  provider <- allocateParty "regular-transfer-provider"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  now <- getTime
+  let transfer = TransferInstructionV2.Transfer with
+        sender = basicAccount sender
+        receiver = basicAccount receiver
+        amount = 10.0
+        instrumentId = usdcInstrumentId admin
+        requestedAt = now
+        executeBefore = addRelTime now (seconds 60)
+        inputHoldingCids = []
+        meta = usdcMetadata
+  let regularTransfer transferArg =
+        exerciseCmd
+          (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+          TransferInstructionV2.TransferFactory_Transfer with
+            transfer = transferArg
+            actors = [sender]
+            extraArgs = emptyExtraArgs
+  submitMustFail (actAs admin <> actAs sender) $ regularTransfer transfer
+  submitMustFail (actAs admin <> actAs sender) $
+    regularTransfer (transfer with sender = custodyAccount sender provider)
+  submitMustFail (actAs admin <> actAs sender) $
+    regularTransfer (transfer with receiver = custodyAccount receiver provider)
+  Some _ <- queryContractId admin factoryCid
+  pure ()
+
+-- | Direct TransferFactory minting updates allowance and supply, creates a
+-- receiver holding, and emits the CIP-0112 mint holdings-change event.
+test_transfer_factory_mint_happy_path : Script ()
+test_transfer_factory_mint_happy_path = script do
+  admin <- allocateParty "mint-direct-admin"
+  minter <- allocateParty "mint-direct-minter"
+  recipient <- allocateParty "mint-direct-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  let transfer = mintTransfer (usdcInstrumentId admin) recipient now
+  tree <-
+    submitTree (actAs minter <> discloseMany disclosures) $
+      exerciseCmd
+        (toInterfaceContractId @TransferInstructionV2.TransferFactory transferFactoryCid)
+        TransferInstructionV2.TransferFactory_Transfer with
+          transfer
+          actors = [minter]
+          extraArgs = emptyExtraArgs
+  holdings <- query @CircleStablecoinHolding recipient
+  case holdings of
+    [(holdingCid, holding)] -> do
+      holding.account === basicAccount recipient
+      holding.amount === 10.0
+      holding.lock === None
+      assertHoldingsChange
+        tree
+        (mintHoldingsChange
+          admin minter recipient [toInterfaceContractId holdingCid] 10.0 usdcMetadata)
+    _ -> abort "direct mint did not create exactly one receiver holding"
+  [mintArg] <- pure
+    (mapOptional
+      (fromAnyChoice @CircleStablecoinHoldingPreapproval @Preapproval_Mint)
+      (treeExercisedArguments tree))
+  mintArg.minter === minter
+  mintArg.transfer === transfer
+  -- The recipient witnesses everything under `Preapproval_Mint`, so the
+  -- allowance and supply updates must run beside it, not under it. The
+  -- mint event, which the recipient observes anyway, runs under it.
+  let isPreapprovalMint =
+        isSome . fromAnyChoice @CircleStablecoinHoldingPreapproval @Preapproval_Mint
+      isAccounting arg =
+        isSome (fromAnyChoice @CircleStablecoinMinterState @MinterState_DecrementAllowance arg)
+          || isSome (fromAnyChoice @CircleStablecoinTotalSupply @TotalSupply_Increment arg)
+      isHoldingsChange =
+        isSome
+          . fromAnyChoice @TransferEventsV2.EventLog @TransferEventsV2.EventLog_HoldingsChange
+      underMint = exercisedUnder isPreapprovalMint tree
+  length (filter isAccounting (treeExercisedArguments tree)) === 2
+  assertMsg "allowance or supply update runs under Preapproval_Mint"
+    (not (any isAccounting underMint))
+  length (filter isHoldingsChange underMint) === 1
+  assertAllowanceAndSupply admin minter 90.0 10.0
+
+-- | A mint to the admin is rejected up front: the admin cannot own a holding.
+test_transfer_factory_mint_rejects_admin_recipient : Script ()
+test_transfer_factory_mint_rejects_admin_recipient = script do
+  admin <- allocateParty "mint-admin-recipient-admin"
+  minter <- allocateParty "mint-admin-recipient-minter"
+  recipient <- allocateParty "mint-admin-recipient-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  submitMustFailWithMessage "transfer receiver cannot be the instrument admin"
+    (actAs minter <> discloseMany disclosures) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory transferFactoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = mintTransfer (usdcInstrumentId admin) admin now
+        actors = [minter]
+        extraArgs = emptyExtraArgs
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | An admin configured as a minter still cannot mint: `Preapproval_Mint`
+-- rejects it, and the allowance and supply updates before it roll back.
+test_transfer_factory_mint_rejects_admin_minter : Script ()
+test_transfer_factory_mint_rejects_admin_minter = script do
+  admin <- allocateParty "mint-admin-minter-admin"
+  recipient <- allocateParty "mint-admin-minter-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin admin recipient 100.0 False Set.empty (Set.singleton admin)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  exerciseMintMustFailWithMessage
+    "minter cannot be the instrument admin"
+    admin
+    disclosures
+    transferFactoryCid
+    (mintTransfer (usdcInstrumentId admin) recipient now)
+    [admin]
+  [] <- query @CircleStablecoinHolding recipient
+  assertAllowanceAndSupply admin admin 100.0 0.0
+
+-- | Minting the entire remaining allowance leaves a zero allowance and the
+-- minted supply.
+test_transfer_factory_mint_exact_allowance : Script ()
+test_transfer_factory_mint_exact_allowance = script do
+  admin <- allocateParty "mint-exact-admin"
+  minter <- allocateParty "mint-exact-minter"
+  recipient <- allocateParty "mint-exact-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 10.0 False Set.empty (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  result <-
+    exerciseMint
+      minter
+      disclosures
+      transferFactoryCid
+      (mintTransfer (usdcInstrumentId admin) recipient now)
+      [minter]
+  case result.output of
+    TransferInstructionV2.TransferInstructionResult_Completed
+      { receiverHoldingCids = [holdingCid] } ->
+        assertMintedHolding recipient holdingCid 10.0
+    _ -> abort "exact-allowance mint did not complete"
+  result.meta === mintResultMeta usdcMetadata
+  assertAllowanceAndSupply admin minter 0.0 10.0
+
+-- | Repeated mints to the same recipient create separate UTXOs and accumulate
+-- supply.
+test_transfer_factory_mint_twice_to_same_recipient : Script ()
+test_transfer_factory_mint_twice_to_same_recipient = script do
+  admin <- allocateParty "mint-twice-admin"
+  minter <- allocateParty "mint-twice-minter"
+  recipient <- allocateParty "mint-twice-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  let transfer = mintTransfer (usdcInstrumentId admin) recipient now
+  _ <- exerciseMint minter disclosures transferFactoryCid transfer [minter]
+  Some (nextMinterStateCid, _) <-
+    queryByKey @CircleStablecoinMinterState admin (usdcInstrumentId admin, minter)
+  Some (nextSupplyCid, _) <-
+    queryByKey @CircleStablecoinTotalSupply admin (usdcInstrumentId admin)
+  nextDisclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      nextMinterStateCid
+      nextSupplyCid
+      preapprovalCid
+      eventEmitterCid
+  _ <- exerciseMint minter nextDisclosures transferFactoryCid transfer [minter]
+  holdings <- query @CircleStablecoinHolding recipient
+  length holdings === 2
+  sum [holding.amount | (_, holding) <- holdings] === 20.0
+  assertAllowanceAndSupply admin minter 80.0 20.0
+
+-- | Mints to distinct recipients are independent UTXOs that share supply.
+test_transfer_factory_mint_multiple_recipients : Script ()
+test_transfer_factory_mint_multiple_recipients = script do
+  admin <- allocateParty "mint-multi-admin"
+  minter <- allocateParty "mint-multi-minter"
+  recipient <- allocateParty "mint-multi-recipient"
+  other <- allocateParty "mint-multi-other"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  otherPreapprovalCid <- submit (actAs admin <> actAs other) $
+    createCmd CircleStablecoinHoldingPreapproval with
+      instrumentId = usdcInstrumentId admin
+      receiver = other
+  firstDisclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  _ <-
+    exerciseMint
+      minter
+      firstDisclosures
+      transferFactoryCid
+      (mintTransfer (usdcInstrumentId admin) recipient now)
+      [minter]
+  Some (nextMinterStateCid, _) <-
+    queryByKey @CircleStablecoinMinterState admin (usdcInstrumentId admin, minter)
+  Some (nextSupplyCid, _) <-
+    queryByKey @CircleStablecoinTotalSupply admin (usdcInstrumentId admin)
+  secondDisclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      nextMinterStateCid
+      nextSupplyCid
+      otherPreapprovalCid
+      eventEmitterCid
+  _ <-
+    exerciseMint
+      minter
+      secondDisclosures
+      transferFactoryCid
+      (mintTransfer (usdcInstrumentId admin) other now)
+      [minter]
+  firstHoldings <- query @CircleStablecoinHolding recipient
+  secondHoldings <- query @CircleStablecoinHolding other
+  length firstHoldings === 1
+  length secondHoldings === 1
+  sum [holding.amount | (_, holding) <- firstHoldings] === 10.0
+  sum [holding.amount | (_, holding) <- secondHoldings] === 10.0
+  assertAllowanceAndSupply admin minter 80.0 20.0
+
+-- | Minting the maximum Numeric 10 value updates balance, supply, and allowance.
+test_transfer_factory_mint_maximum_amount : Script ()
+test_transfer_factory_mint_maximum_amount = script do
+  admin <- allocateParty "mint-max-admin"
+  minter <- allocateParty "mint-max-minter"
+  recipient <- allocateParty "mint-max-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient maxNumeric10 False Set.empty (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  result <-
+    exerciseMint
+      minter
+      disclosures
+      transferFactoryCid
+      (mintTransferAmount (usdcInstrumentId admin) recipient now maxNumeric10)
+      [minter]
+  case result.output of
+    TransferInstructionV2.TransferInstructionResult_Completed
+      { receiverHoldingCids = [holdingCid] } ->
+        assertMintedHolding recipient holdingCid maxNumeric10
+    _ -> abort "maximum-amount mint did not complete"
+  assertAllowanceAndSupply admin minter 0.0 maxNumeric10
+
+-- | A mint that would overflow Numeric 10 supply is rejected without debiting
+-- allowance.
+test_transfer_factory_mint_rejects_supply_overflow : Script ()
+test_transfer_factory_mint_rejects_supply_overflow = script do
+  admin <- allocateParty "mint-overflow-admin"
+  minter <- allocateParty "mint-overflow-minter"
+  recipient <- allocateParty "mint-overflow-recipient"
+  let instrumentId = usdcInstrumentId admin
+  transferFactoryCid <- submit admin $
+    createCmd CircleStablecoinTransferFactory with instrumentId
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner = admin
+    masterMinter = admin
+    blocklister = admin
+    unblocklister = admin
+    pauser = admin
+    metadataUpdater = admin
+    enabledMinters = Set.singleton minter
+    minterControllers = Map.empty
+    paused = False
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  _ <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.empty
+  minterStateCid <- submit admin $ createCmd CircleStablecoinMinterState with
+    instrumentId
+    minter
+    allowance = 1.0
+  supplyCid <- submit admin $ createCmd CircleStablecoinTotalSupply with
+    instrumentId
+    amount = maxNumeric10
+    supplyMonitors = []
+  preapprovalCid <- submit (actAs admin <> actAs recipient) $
+    createCmd CircleStablecoinHoldingPreapproval with instrumentId; receiver = recipient
+  (eventEmitterCid, _) <- createMonitoredTransferEventEmitter admin instrumentId
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  exerciseMintMustFail
+    minter
+    disclosures
+    transferFactoryCid
+    (mintTransferAmount instrumentId recipient now 1.0)
+    [minter]
+  Some (_, minterState) <-
+    queryByKey @CircleStablecoinMinterState admin (instrumentId, minter)
+  minterState.allowance === 1.0
+  Some (_, totalSupply) <-
+    queryByKey @CircleStablecoinTotalSupply admin instrumentId
+  totalSupply.amount === maxNumeric10
+  [] <- query @CircleStablecoinHolding recipient
+  pure ()
+
+-- | A minter state contract alone does not authorize a mint. The sender must
+-- be in `enabledMinters`; otherwise a contract planted outside the intent
+-- flow would carry minting authority the issuer state never granted.
+test_transfer_factory_mint_rejects_minter_absent_from_enabled_set : Script ()
+test_transfer_factory_mint_rejects_minter_absent_from_enabled_set = script do
+  admin <- allocateParty "mint-unenabled-admin"
+  minter <- allocateParty "mint-unenabled-minter"
+  recipient <- allocateParty "mint-unenabled-recipient"
+  let instrumentId = usdcInstrumentId admin
+  (transferFactoryCid, _, stateCid, minterStateCid,
+    (supplyCid, preapprovalCid, eventEmitterCid)) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty Set.empty
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  exerciseMintMustFailWithMessage
+    "mint sender is not a registered minter"
+    minter
+    disclosures
+    transferFactoryCid
+    (mintTransferAmount instrumentId recipient now 10.0)
+    [minter]
+  Some (_, minterState) <-
+    queryByKey @CircleStablecoinMinterState admin (instrumentId, minter)
+  minterState.allowance === 100.0
+  [] <- query @CircleStablecoinHolding recipient
+  pure ()
+
+-- | Minting rejects an actor that has no configured minter allowance.
+test_transfer_factory_mint_rejects_unconfigured_minter : Script ()
+test_transfer_factory_mint_rejects_unconfigured_minter = script do
+  admin <- allocateParty "mint-authority-admin"
+  minter <- allocateParty "mint-authority-minter"
+  attacker <- allocateParty "mint-authority-attacker"
+  recipient <- allocateParty "mint-authority-recipient"
+  (transferFactoryCid, _, stateCid, _, _) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  stateDisclosure <- requireDisclosure admin stateCid
+  now <- getTime
+  exerciseMintMustFail
+    attacker
+    [transferFactoryDisclosure, stateDisclosure]
+    transferFactoryCid
+    (mintTransfer (usdcInstrumentId admin) recipient now)
+    [attacker]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Minting rejects an amount above the configured minter allowance and leaves
+-- the allowance and supply unchanged.
+test_transfer_factory_mint_rejects_insufficient_allowance : Script ()
+test_transfer_factory_mint_rejects_insufficient_allowance = script do
+  admin <- allocateParty "mint-allowance-admin"
+  minter <- allocateParty "mint-allowance-minter"
+  recipient <- allocateParty "mint-allowance-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 5.0 False Set.empty (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  let transfer =
+        (mintTransfer (usdcInstrumentId admin) recipient now) with amount = 10.0
+  exerciseMintMustFailWithMessage
+    "insufficient minter allowance"
+    minter
+    disclosures
+    transferFactoryCid
+    transfer
+    [minter]
+  assertAllowanceAndSupply admin minter 5.0 0.0
+
+-- | A configured minter with a zero allowance cannot mint.
+test_transfer_factory_mint_rejects_zero_allowance : Script ()
+test_transfer_factory_mint_rejects_zero_allowance = script do
+  admin <- allocateParty "mint-zero-allowance-admin"
+  minter <- allocateParty "mint-zero-allowance-minter"
+  recipient <- allocateParty "mint-zero-allowance-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 0.0 False Set.empty (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  exerciseMintMustFailWithMessage
+    "insufficient minter allowance"
+    minter
+    disclosures
+    transferFactoryCid
+    (mintTransfer (usdcInstrumentId admin) recipient now)
+    [minter]
+  assertAllowanceAndSupply admin minter 0.0 0.0
+
+-- | Minting rejects a non-positive amount before mutating state.
+test_transfer_factory_mint_rejects_nonpositive_amount : Script ()
+test_transfer_factory_mint_rejects_nonpositive_amount = script do
+  admin <- allocateParty "mint-amount-admin"
+  minter <- allocateParty "mint-amount-minter"
+  recipient <- allocateParty "mint-amount-recipient"
+  (transferFactoryCid, _, _, _, _) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  exerciseMintMustFail
+    minter
+    [transferFactoryDisclosure]
+    transferFactoryCid
+    ((mintTransfer instrumentId recipient now) with amount = 0.0)
+    [minter]
+  exerciseMintMustFail
+    minter
+    [transferFactoryDisclosure]
+    transferFactoryCid
+    ((mintTransfer instrumentId recipient now) with amount = -1.0)
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | CIP-0112 requires executeBefore in the future and requestedAt not in the
+-- future.
+test_transfer_factory_mint_rejects_invalid_timestamps : Script ()
+test_transfer_factory_mint_rejects_invalid_timestamps = script do
+  admin <- allocateParty "mint-deadline-admin"
+  minter <- allocateParty "mint-deadline-minter"
+  recipient <- allocateParty "mint-deadline-recipient"
+  (transferFactoryCid, _, _, _, _) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  exerciseMintMustFail
+    minter
+    [transferFactoryDisclosure]
+    transferFactoryCid
+    ((mintTransfer instrumentId recipient now) with executeBefore = now)
+    [minter]
+  let later = addRelTime now (seconds 60)
+  exerciseMintMustFail
+    minter
+    [transferFactoryDisclosure]
+    transferFactoryCid
+    ((mintTransfer instrumentId recipient later) with
+      executeBefore = addRelTime later (seconds 60))
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | A mint transfer must not also consume existing holdings.
+test_transfer_factory_mint_rejects_input_holdings : Script ()
+test_transfer_factory_mint_rejects_input_holdings = script do
+  admin <- allocateParty "mint-inputs-admin"
+  minter <- allocateParty "mint-inputs-minter"
+  recipient <- allocateParty "mint-inputs-recipient"
+  (transferFactoryCid, _, stateCid, _, _) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  stateDisclosure <- requireDisclosure admin stateCid
+  now <- getTime
+  exerciseMintMustFail
+    minter
+    [transferFactoryDisclosure, stateDisclosure]
+    transferFactoryCid
+    ((mintTransfer (usdcInstrumentId admin) recipient now) with
+      inputHoldingCids = [coerceContractId transferFactoryCid])
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Minting requires exactly one minter actor.
+test_transfer_factory_mint_rejects_extra_actors : Script ()
+test_transfer_factory_mint_rejects_extra_actors = script do
+  admin <- allocateParty "mint-actors-admin"
+  minter <- allocateParty "mint-actors-minter"
+  extra <- allocateParty "mint-actors-extra"
+  recipient <- allocateParty "mint-actors-recipient"
+  (transferFactoryCid, _, stateCid, _, _) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  stateDisclosure <- requireDisclosure admin stateCid
+  now <- getTime
+  let transfer = mintTransfer (usdcInstrumentId admin) recipient now
+  exerciseMintMustFail
+    minter
+    [transferFactoryDisclosure, stateDisclosure]
+    transferFactoryCid
+    transfer
+    []
+  submitMustFail
+    (actAs minter <> actAs extra <> discloseMany
+      [transferFactoryDisclosure, stateDisclosure]) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory transferFactoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors = [minter, extra]
+        extraArgs = emptyExtraArgs
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | A transfer cannot use the CIP-0112 mint account as sender and the burn
+-- account as receiver in the same request.
+test_transfer_factory_rejects_mixed_mint_and_burn_accounts : Script ()
+test_transfer_factory_rejects_mixed_mint_and_burn_accounts = script do
+  admin <- allocateParty "mint-burn-mix-admin"
+  minter <- allocateParty "mint-burn-mix-minter"
+  recipient <- allocateParty "mint-burn-mix-recipient"
+  (transferFactoryCid, _, _, _, _) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  now <- getTime
+  exerciseMintMustFail
+    minter
+    [transferFactoryDisclosure]
+    transferFactoryCid
+    ((mintTransfer (usdcInstrumentId admin) recipient now) with
+      receiver = burnAccount)
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Minting rejects a transfer whose instrument does not match the factory.
+test_transfer_factory_mint_rejects_instrument_mismatch : Script ()
+test_transfer_factory_mint_rejects_instrument_mismatch = script do
+  admin <- allocateParty "mint-instrument-admin"
+  minter <- allocateParty "mint-instrument-minter"
+  recipient <- allocateParty "mint-instrument-recipient"
+  (transferFactoryCid, _, _, _, _) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  now <- getTime
+  exerciseMintMustFail
+    minter
+    [transferFactoryDisclosure]
+    transferFactoryCid
+    ((mintTransfer (usdcInstrumentId admin) recipient now) with
+      instrumentId = HoldingV2.InstrumentId with admin; id = "EURC")
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Minting requires an active recipient preapproval.
+test_transfer_factory_mint_rejects_missing_preapproval : Script ()
+test_transfer_factory_mint_rejects_missing_preapproval = script do
+  admin <- allocateParty "mint-preapproval-admin"
+  minter <- allocateParty "mint-preapproval-minter"
+  recipient <- allocateParty "mint-preapproval-recipient"
+  let instrumentId = usdcInstrumentId admin
+  transferFactoryCid <- submit admin $
+    createCmd CircleStablecoinTransferFactory with instrumentId
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner = admin
+    masterMinter = admin
+    blocklister = admin
+    unblocklister = admin
+    pauser = admin
+    metadataUpdater = admin
+    enabledMinters = Set.singleton minter
+    minterControllers = Map.empty
+    paused = False
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  _ <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = Set.empty
+  minterStateCid <- submit admin $ createCmd CircleStablecoinMinterState with
+    instrumentId
+    minter
+    allowance = 100.0
+  supplyCid <- submit admin $ createCmd CircleStablecoinTotalSupply with
+    instrumentId
+    amount = 0.0
+    supplyMonitors = []
+  transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+  stateDisclosure <- requireDisclosure admin stateCid
+  minterStateDisclosure <- requireDisclosure admin minterStateCid
+  supplyDisclosure <- requireDisclosure admin supplyCid
+  now <- getTime
+  exerciseMintMustFail
+    minter
+    [ transferFactoryDisclosure
+    , stateDisclosure
+    , minterStateDisclosure
+    , supplyDisclosure
+    ]
+    transferFactoryCid
+    (mintTransfer instrumentId recipient now)
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Minting rejects paused state.
+test_transfer_factory_mint_rejects_paused : Script ()
+test_transfer_factory_mint_rejects_paused = script do
+  admin <- allocateParty "mint-paused-admin"
+  minter <- allocateParty "mint-paused-minter"
+  recipient <- allocateParty "mint-paused-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 True Set.empty (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  exerciseMintMustFailWithMessage
+    "instrument is paused"
+    minter
+    disclosures
+    transferFactoryCid
+    (mintTransfer (usdcInstrumentId admin) recipient now)
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Minting rejects a blocklisted minter.
+test_transfer_factory_mint_rejects_blocklisted_minter : Script ()
+test_transfer_factory_mint_rejects_blocklisted_minter = script do
+  admin <- allocateParty "mint-blocklisted-minter-admin"
+  minter <- allocateParty "mint-blocklisted-minter"
+  recipient <- allocateParty "mint-blocklisted-minter-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 False (Set.singleton minter) (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  exerciseMintMustFailWithMessage
+    "is blocklisted"
+    minter
+    disclosures
+    transferFactoryCid
+    (mintTransfer (usdcInstrumentId admin) recipient now)
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Minting rejects a blocklisted recipient.
+test_transfer_factory_mint_rejects_blocklisted_recipient : Script ()
+test_transfer_factory_mint_rejects_blocklisted_recipient = script do
+  admin <- allocateParty "mint-blocklist-admin"
+  minter <- allocateParty "mint-blocklist-minter"
+  recipient <- allocateParty "mint-blocklist-recipient"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter recipient 100.0 False (Set.singleton recipient) (Set.singleton minter)
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+  exerciseMintMustFailWithMessage
+    "is blocklisted"
+    minter
+    disclosures
+    transferFactoryCid
+    (mintTransfer (usdcInstrumentId admin) recipient now)
+    [minter]
+  assertAllowanceAndSupply admin minter 100.0 0.0

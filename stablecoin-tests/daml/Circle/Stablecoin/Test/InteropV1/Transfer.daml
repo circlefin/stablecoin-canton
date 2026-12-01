@@ -1,0 +1,389 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | v1 TransferFactory + TransferInstruction interface coverage: exercise
+-- direct and two-step transfers through the v1 interface and verify the
+-- underlying state changes are visible through both v1 and v2 views.
+module Circle.Stablecoin.Test.InteropV1.Transfer where
+
+import DA.Assert ((===))
+import DA.Date (Month(..), date)
+import DA.Optional (isSome)
+import DA.Set qualified as Set
+import DA.Time (time)
+import Daml.Script
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Holding.Preapproval
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (emptyExtraArgs, submitMustFailWithMessage)
+import Circle.Stablecoin.Test.TransferFactory (bootstrapRegular)
+import Splice.Api.Token.HoldingV1 qualified as HoldingV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import DA.TextMap qualified as TextMap
+import Splice.Api.Token.MetadataV1 (
+    ExtraArgs(..),
+    Metadata(..),
+    emptyChoiceContext,
+    emptyMetadata,
+  )
+import Splice.Api.Token.TransferInstructionV1 qualified as TransferInstructionV1
+import Splice.TokenStandard.Utils (basicAccount)
+
+-- | v1 direct transfer via the receiver's preapproval. Verifies that the
+-- v1 TransferFactory_Transfer choice reaches our regular-transfer path,
+-- delivers through Preapproval_Transfer, and returns a v1 Completed result
+-- whose payload CID resolves to a 40.0-USDC holding owned by `receiver`.
+test_v1_direct_transfer_via_preapproval : Script ()
+test_v1_direct_transfer_via_preapproval = script do
+  admin <- allocateParty "v1-direct-admin"
+  sender <- allocateParty "v1-direct-sender"
+  receiver <- allocateParty "v1-direct-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+
+  inputCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding
+    with
+      instrumentId
+      account = basicAccount sender
+      amount = 100.0
+      lock = None
+
+  preapprovalFactoryCid <- submit admin $ createCmd CircleStablecoinPreapprovalFactory
+    with instrumentId
+  Some disclosure <- queryDisclosure admin preapprovalFactoryCid
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState admin instrumentId
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  _ <- submit (actAs receiver <> disclose disclosure <> disclose stateDisclosure) $
+    exerciseCmd preapprovalFactoryCid PreapprovalFactory_CreatePreapproval
+      with
+        receiver
+        extraArgs = emptyExtraArgs
+
+  let transferV1 = mkV1Transfer instrumentId sender receiver 40.0 inputCid
+      factoryV1Cid = toInterfaceContractId @TransferInstructionV1.TransferFactory factoryCid
+
+  result <- submit (actAs admin <> actAs sender) $
+    exerciseCmd factoryV1Cid
+      TransferInstructionV1.TransferFactory_Transfer with
+        expectedAdmin = admin
+        transfer = transferV1
+        extraArgs = emptyExtraArgs
+
+  case result.output of
+    TransferInstructionV1.TransferInstructionResult_Completed { receiverHoldingCids } -> do
+      [holdingV1Cid] <- pure receiverHoldingCids
+      assertV1HoldingShape holdingV1Cid instrumentId receiver 40.0
+    _ -> assertFail "expected Completed output for v1 direct transfer via preapproval"
+
+-- | v1 two-step transfer: submit → pending TransferInstruction → v1 Accept.
+-- Confirms end-to-end that v1 Accept is consuming and yields a Completed
+-- result whose payload CID resolves to a 40.0-USDC receiver holding.
+test_v1_two_step_transfer_accept : Script ()
+test_v1_two_step_transfer_accept = script do
+  admin <- allocateParty "v1-2step-admin"
+  sender <- allocateParty "v1-2step-sender"
+  receiver <- allocateParty "v1-2step-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+
+  inputCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding
+    with
+      instrumentId
+      account = basicAccount sender
+      amount = 100.0
+      lock = None
+
+  let transferV1 = mkV1Transfer instrumentId sender receiver 40.0 inputCid
+      factoryV1Cid = toInterfaceContractId @TransferInstructionV1.TransferFactory factoryCid
+
+  submitResult <- submit (actAs admin <> actAs sender) $
+    exerciseCmd factoryV1Cid
+      TransferInstructionV1.TransferFactory_Transfer with
+        expectedAdmin = admin
+        transfer = transferV1
+        extraArgs = emptyExtraArgs
+
+  -- Two-step locks exactly `amount` (40) up-front and hands the remaining
+  -- 60 back to the sender as change on the initial submit. Assert that so
+  -- the full 100 is accounted for across submit + Accept.
+  [submitChangeCid] <- pure submitResult.senderChangeCids
+  assertV1HoldingShape submitChangeCid instrumentId sender 60.0
+
+  instrV1Cid <- case submitResult.output of
+    TransferInstructionV1.TransferInstructionResult_Pending { transferInstructionCid } ->
+      pure transferInstructionCid
+    _ -> abort "expected Pending output — receiver has no preapproval, so two-step is required"
+
+  acceptResult <- submit (actAs admin <> actAs receiver) $
+    exerciseCmd instrV1Cid
+      TransferInstructionV1.TransferInstruction_Accept with
+        extraArgs = emptyExtraArgs
+
+  case acceptResult.output of
+    TransferInstructionV1.TransferInstructionResult_Completed { receiverHoldingCids } -> do
+      [holdingV1Cid] <- pure receiverHoldingCids
+      assertV1HoldingShape holdingV1Cid instrumentId receiver 40.0
+    _ -> assertFail "expected Completed output from v1 TransferInstruction_Accept"
+
+  archivedInstr <- queryInterfaceContractId receiver instrV1Cid
+  case archivedInstr of
+    None -> pure ()
+    Some _ -> assertFail "v1 Accept should have consumed the TransferInstruction contract"
+
+-- | v1 `TransferInstruction_Accept` on Completed returns metadata that
+-- (a) preserves the caller's `extraArgs.meta` values verbatim and
+-- (b) adds Splice's v1 tx-history tags (`tx-kind`, `sender`, `receiver`)
+-- so v1 wallets parsing transaction history see the same shape they'd
+-- get from a v1-native token.
+test_v1_two_step_transfer_accept_returns_v1_tx_history_meta : Script ()
+test_v1_two_step_transfer_accept_returns_v1_tx_history_meta = script do
+  admin <- allocateParty "v1-meta-admin"
+  sender <- allocateParty "v1-meta-sender"
+  receiver <- allocateParty "v1-meta-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+
+  inputCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding
+    with
+      instrumentId; account = basicAccount sender; amount = 100.0; lock = None
+
+  let transferV1 = mkV1Transfer instrumentId sender receiver 40.0 inputCid
+      factoryV1Cid = toInterfaceContractId @TransferInstructionV1.TransferFactory factoryCid
+
+  submitResult <- submit (actAs admin <> actAs sender) $
+    exerciseCmd factoryV1Cid
+      TransferInstructionV1.TransferFactory_Transfer with
+        expectedAdmin = admin; transfer = transferV1; extraArgs = emptyExtraArgs
+
+  instrV1Cid <- case submitResult.output of
+    TransferInstructionV1.TransferInstructionResult_Pending { transferInstructionCid } ->
+      pure transferInstructionCid
+    _ -> abort "expected Pending output"
+
+  let receiverMeta = Metadata with
+        values = TextMap.fromList [("wallet-tag", "v1-accept-tag")]
+  acceptResult <- submit (actAs admin <> actAs receiver) $
+    exerciseCmd instrV1Cid
+      TransferInstructionV1.TransferInstruction_Accept with
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = receiverMeta
+
+  -- Caller's own key/value survives verbatim.
+  TextMap.lookup "wallet-tag" acceptResult.meta.values === Some "v1-accept-tag"
+  -- Splice v1 tx-history tags are added on Completed. The exact string
+  -- form of party values is Splice's business; assert presence + tx-kind.
+  TextMap.lookup "splice.lfdecentralizedtrust.org/tx-kind" acceptResult.meta.values
+    === Some "transfer"
+  assertMsg "expected sender tx-history key" $
+    isSome (TextMap.lookup "splice.lfdecentralizedtrust.org/sender" acceptResult.meta.values)
+  assertMsg "expected receiver tx-history key" $
+    isSome (TextMap.lookup "splice.lfdecentralizedtrust.org/receiver" acceptResult.meta.values)
+
+-- | v1 Reject on a pending instruction: consuming choice, returns the
+-- sender's locked funding as change and archives the instruction.
+test_v1_two_step_transfer_reject : Script ()
+test_v1_two_step_transfer_reject = script do
+  admin <- allocateParty "v1-reject-admin"
+  sender <- allocateParty "v1-reject-sender"
+  receiver <- allocateParty "v1-reject-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+
+  inputCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding
+    with
+      instrumentId; account = basicAccount sender; amount = 100.0; lock = None
+
+  let transferV1 = mkV1Transfer instrumentId sender receiver 40.0 inputCid
+      factoryV1Cid = toInterfaceContractId @TransferInstructionV1.TransferFactory factoryCid
+
+  submitResult <- submit (actAs admin <> actAs sender) $
+    exerciseCmd factoryV1Cid
+      TransferInstructionV1.TransferFactory_Transfer with
+        expectedAdmin = admin; transfer = transferV1; extraArgs = emptyExtraArgs
+
+  -- Two-step submit locks exactly `amount` (40) and returns the remaining
+  -- 60 as change up-front; assert that so the full 100 is accounted for
+  -- across submit + Reject.
+  [submitChangeCid] <- pure submitResult.senderChangeCids
+  assertV1HoldingShape submitChangeCid instrumentId sender 60.0
+
+  instrV1Cid <- case submitResult.output of
+    TransferInstructionV1.TransferInstructionResult_Pending { transferInstructionCid } ->
+      pure transferInstructionCid
+    _ -> abort "expected Pending output"
+
+  rejectResult <- submit (actAs admin <> actAs receiver) $
+    exerciseCmd instrV1Cid
+      TransferInstructionV1.TransferInstruction_Reject with extraArgs = emptyExtraArgs
+
+  case rejectResult.output of
+    TransferInstructionV1.TransferInstructionResult_Failed -> pure ()
+    _ -> assertFail "expected Failed output from v1 TransferInstruction_Reject"
+
+  -- Reject unlocks the 40 locked in the instruction back to the sender.
+  [changeCid] <- pure rejectResult.senderChangeCids
+  assertV1HoldingShape changeCid instrumentId sender 40.0
+
+  archivedInstr <- queryInterfaceContractId receiver instrV1Cid
+  case archivedInstr of
+    None -> pure ()
+    Some _ -> assertFail "v1 Reject should have consumed the TransferInstruction contract"
+
+-- | v1 Withdraw on a pending instruction: sender-initiated cancel, same
+-- Failed shape as Reject; instruction archived.
+test_v1_two_step_transfer_withdraw : Script ()
+test_v1_two_step_transfer_withdraw = script do
+  admin <- allocateParty "v1-withdraw-admin"
+  sender <- allocateParty "v1-withdraw-sender"
+  receiver <- allocateParty "v1-withdraw-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+
+  inputCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding
+    with
+      instrumentId; account = basicAccount sender; amount = 100.0; lock = None
+
+  let transferV1 = mkV1Transfer instrumentId sender receiver 40.0 inputCid
+      factoryV1Cid = toInterfaceContractId @TransferInstructionV1.TransferFactory factoryCid
+
+  submitResult <- submit (actAs admin <> actAs sender) $
+    exerciseCmd factoryV1Cid
+      TransferInstructionV1.TransferFactory_Transfer with
+        expectedAdmin = admin; transfer = transferV1; extraArgs = emptyExtraArgs
+
+  -- Two-step submit locks 40 and returns the remaining 60 to the sender.
+  [submitChangeCid] <- pure submitResult.senderChangeCids
+  assertV1HoldingShape submitChangeCid instrumentId sender 60.0
+
+  instrV1Cid <- case submitResult.output of
+    TransferInstructionV1.TransferInstructionResult_Pending { transferInstructionCid } ->
+      pure transferInstructionCid
+    _ -> abort "expected Pending output"
+
+  withdrawResult <- submit (actAs admin <> actAs sender) $
+    exerciseCmd instrV1Cid
+      TransferInstructionV1.TransferInstruction_Withdraw with extraArgs = emptyExtraArgs
+
+  case withdrawResult.output of
+    TransferInstructionV1.TransferInstructionResult_Failed -> pure ()
+    _ -> assertFail "expected Failed output from v1 TransferInstruction_Withdraw"
+
+  [changeCid] <- pure withdrawResult.senderChangeCids
+  assertV1HoldingShape changeCid instrumentId sender 40.0
+
+  archivedInstr <- queryInterfaceContractId sender instrV1Cid
+  case archivedInstr of
+    None -> pure ()
+    Some _ -> assertFail "v1 Withdraw should have consumed the TransferInstruction contract"
+
+-- | A v1 transfer whose `instrumentId` does not match the factory's is
+-- rejected by `dispatchTransfer`, not silently rerouted.
+test_v1_transfer_rejects_mismatched_instrument : Script ()
+test_v1_transfer_rejects_mismatched_instrument = script do
+  admin <- allocateParty "v1-mismatch-admin"
+  sender <- allocateParty "v1-mismatch-sender"
+  receiver <- allocateParty "v1-mismatch-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+
+  inputCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding
+    with
+      instrumentId; account = basicAccount sender; amount = 100.0; lock = None
+
+  let mismatched = HoldingV1.InstrumentId with
+        admin = instrumentId.admin
+        id = "NOT-USDC"
+      transferV1 = (mkV1Transfer instrumentId sender receiver 40.0 inputCid)
+        with instrumentId = mismatched
+      factoryV1Cid = toInterfaceContractId @TransferInstructionV1.TransferFactory factoryCid
+
+  submitMustFailWithMessage
+    "transfer instrument does not match factory"
+    (actAs admin <> actAs sender) $
+    exerciseCmd factoryV1Cid
+      TransferInstructionV1.TransferFactory_Transfer with
+        expectedAdmin = admin
+        transfer = transferV1
+        extraArgs = emptyExtraArgs
+
+-- | v1 Update is not part of our lifecycle: the Splice default helper
+-- returns an aborting impl, so the choice fails deterministically.
+test_v1_two_step_transfer_update_aborts : Script ()
+test_v1_two_step_transfer_update_aborts = script do
+  admin <- allocateParty "v1-update-admin"
+  sender <- allocateParty "v1-update-sender"
+  receiver <- allocateParty "v1-update-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+
+  inputCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding
+    with
+      instrumentId; account = basicAccount sender; amount = 100.0; lock = None
+
+  let transferV1 = mkV1Transfer instrumentId sender receiver 40.0 inputCid
+      factoryV1Cid = toInterfaceContractId @TransferInstructionV1.TransferFactory factoryCid
+
+  submitResult <- submit (actAs admin <> actAs sender) $
+    exerciseCmd factoryV1Cid
+      TransferInstructionV1.TransferFactory_Transfer with
+        expectedAdmin = admin; transfer = transferV1; extraArgs = emptyExtraArgs
+
+  instrV1Cid <- case submitResult.output of
+    TransferInstructionV1.TransferInstructionResult_Pending { transferInstructionCid } ->
+      pure transferInstructionCid
+    _ -> abort "expected Pending output"
+
+  submitMustFailWithMessage
+    "update is not used on transfer instruction compatibility wrappers"
+    (actAs admin <> actAs sender) $
+    exerciseCmd instrV1Cid
+      TransferInstructionV1.TransferInstruction_Update with
+        extraActors = []
+        extraArgs = emptyExtraArgs
+
+-- | Fetch the concrete holding behind a `HoldingV1.Holding` interface CID
+-- and assert it matches the expected instrument / owner / amount.
+assertV1HoldingShape :
+  ContractId HoldingV1.Holding ->
+  HoldingV2.InstrumentId ->
+  Party ->
+  Decimal ->
+  Script ()
+assertV1HoldingShape v1Cid instrumentId owner expectedAmount = do
+  let concreteCid = fromInterfaceContractId
+        @CircleStablecoinHolding v1Cid
+  Some h <- queryContractId owner concreteCid
+  h.account === basicAccount owner
+  h.instrumentId === instrumentId
+  h.amount === expectedAmount
+
+-- | Build a v1-shape `Transfer` record with the fixed test values
+-- (`requestedAt = 1970-01-01`, `executeBefore = 2100-01-01`, empty meta).
+mkV1Transfer :
+  HoldingV2.InstrumentId ->
+  Party ->
+  Party ->
+  Decimal ->
+  ContractId CircleStablecoinHolding ->
+  TransferInstructionV1.Transfer
+mkV1Transfer instrumentId sender receiver amount inputCid =
+  TransferInstructionV1.Transfer with
+    sender
+    receiver
+    amount
+    instrumentId = HoldingV1.InstrumentId with
+      admin = instrumentId.admin
+      id = instrumentId.id
+    requestedAt = time (date 1970 Jan 1) 0 0 0
+    executeBefore = time (date 2100 Jan 1) 0 0 0
+    inputHoldingCids =
+      [toInterfaceContractId @HoldingV1.Holding inputCid]
+    meta = emptyMetadata

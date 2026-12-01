@@ -1,0 +1,143 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Circle-internal stablecoin mint and burn wrapper surface.
+module Circle.Stablecoin.Transfer.MintFactory where
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Transfer.Factory
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (ExtraArgs(..), Metadata)
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (basicAccount, burnAccount, mintAccount)
+
+fromHoldingInterface :
+  ContractId HoldingV2.Holding -> ContractId CircleStablecoinHolding
+fromHoldingInterface = fromInterfaceContractId
+
+-- | Result of `CircleMintFactory_Mint`.
+data CircleMintFactory_MintResult = CircleMintFactory_MintResult with
+    holdingCid : ContractId CircleStablecoinHolding
+    meta : Metadata
+      -- ^ Carried through from the downstream `TransferInstructionResult`.
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `CircleMintFactory_Burn`.
+data CircleMintFactory_BurnResult = CircleMintFactory_BurnResult with
+    senderChangeCid : Optional (ContractId CircleStablecoinHolding)
+    meta : Metadata
+      -- ^ Carried through from the downstream `TransferInstructionResult`.
+  deriving (Eq, Show, Serializable)
+
+-- | Stable wrapper that delegates mint and burn to the V2 transfer factory.
+--
+-- Each wrapper constructs the canonical CIP-0112 transfer. Validation,
+-- allowance, and supply effects remain centralized in the transfer factory.
+-- A burn's holding and event effects happen there too; a mint's happen in
+-- `Preapproval_Mint`, which the factory exercises on the recipient's
+-- preapproval. Ordinary minters are not stakeholders of issuer state, total
+-- supply, the blocklist, a mint recipient's preapproval, the V2 transfer
+-- factory, or the transfer event emitter, so a minter-only submit must
+-- disclose the ones its flow reads. Authorization still comes from this
+-- wrapper and does not require the admin signing key.
+template CircleMintFactory
+  with
+    instrumentId : HoldingV2.InstrumentId
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    -- | Request minting to a recipient through the downstream V2 mint flow.
+    nonconsuming choice CircleMintFactory_Mint
+      : CircleMintFactory_MintResult
+      with
+        minter : Party
+        recipient : Party
+        amount : Decimal
+        requestedAt : Time
+        executeBefore : Time
+        extraArgs : ExtraArgs
+      controller minter
+      do
+        (transferFactoryCid, _) <-
+          fetchByKey @CircleStablecoinTransferFactory instrumentId
+        let transferFactoryInterfaceCid =
+              toInterfaceContractId @TransferInstructionV2.TransferFactory
+                transferFactoryCid
+        let transfer = TransferInstructionV2.Transfer with
+              sender = mintAccount
+              receiver = basicAccount recipient
+              amount
+              instrumentId
+              requestedAt
+              executeBefore
+              inputHoldingCids = []
+              meta = extraArgs.meta
+        result <- exercise transferFactoryInterfaceCid
+          TransferInstructionV2.TransferFactory_Transfer with
+            transfer
+            actors = [minter]
+            extraArgs
+        case result.output of
+          TransferInstructionV2.TransferInstructionResult_Completed
+            { receiverHoldingCids = [holdingCid] } ->
+              pure CircleMintFactory_MintResult with
+                holdingCid = fromHoldingInterface holdingCid
+                meta = result.meta
+          _ -> abort "mint transfer did not produce exactly one receiver holding"
+
+    -- | Request burning holdings and optionally return a change holding.
+    nonconsuming choice CircleMintFactory_Burn
+      : CircleMintFactory_BurnResult
+      with
+        minter : Party
+        holdingCids : [ContractId CircleStablecoinHolding]
+        amount : Decimal
+        requestedAt : Time
+        executeBefore : Time
+        extraArgs : ExtraArgs
+      controller minter
+      do
+        (transferFactoryCid, _) <-
+          fetchByKey @CircleStablecoinTransferFactory instrumentId
+        let transferFactoryInterfaceCid =
+              toInterfaceContractId @TransferInstructionV2.TransferFactory
+                transferFactoryCid
+        let transfer = TransferInstructionV2.Transfer with
+              sender = basicAccount minter
+              receiver = burnAccount
+              amount
+              instrumentId
+              requestedAt
+              executeBefore
+              inputHoldingCids =
+                map (toInterfaceContractId @HoldingV2.Holding) holdingCids
+              meta = extraArgs.meta
+        result <- exercise transferFactoryInterfaceCid
+          TransferInstructionV2.TransferFactory_Transfer with
+            transfer
+            actors = [minter]
+            extraArgs
+        senderChangeCid <- case result.senderChangeCids of
+          [] -> pure None
+          [changeCid] ->
+            pure (Some (fromInterfaceContractId @CircleStablecoinHolding changeCid))
+          _ -> abort "burn transfer produced more than one change holding"
+        pure CircleMintFactory_BurnResult with
+          senderChangeCid
+          meta = result.meta

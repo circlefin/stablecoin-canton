@@ -1,0 +1,281 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Transfer and administrative event emitter tests.
+module Circle.Stablecoin.Test.Events where
+
+import DA.Assert ((===))
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.AdminEventEmitter
+import Circle.Stablecoin.Instrument.MovementEvents (movementObservers)
+import Circle.Stablecoin.Test.Common (usdcInstrumentId, usdcMetadata)
+import Circle.Stablecoin.Instrument.TransferEventEmitter
+import Circle.Stablecoin.Common.Types (MonitorScope(..))
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.TokenStandard.Utils (basicAccount)
+
+assertSingleChoice : Text -> TransactionTree -> Script ()
+assertSingleChoice expected (TransactionTree [ExercisedEvent exercisedEvent]) = do
+  exercisedEvent.choice === expected
+  null exercisedEvent.childEvents === True
+assertSingleChoice expected _ =
+  error ("Expected one exercised root for choice " <> expected)
+
+emptyHoldingsChange : Party -> [Party] -> TransferEventsV2.EventLog_HoldingsChange
+emptyHoldingsChange admin observers = TransferEventsV2.EventLog_HoldingsChange with
+  admin
+  account = basicAccount admin
+  inputHoldingCids = []
+  transferLegSides = []
+  outputHoldingCids = []
+  observers
+  extraArgs = ExtraArgs with
+    context = emptyChoiceContext
+    meta = usdcMetadata
+
+-- | The transfer emitter returns the CIP-0112 view and preserves its stable CID.
+test_transfer_event_emitter : Script ()
+test_transfer_event_emitter = script do
+  admin <- allocateParty "event-admin"
+  movementMonitor <- allocateParty "event-movement-monitor"
+  let instrumentId = usdcInstrumentId admin
+  emitterCid <- submit admin $ createCmd CircleStablecoinTransferEventEmitter with
+    instrumentId
+    movementMonitors = [movementMonitor]
+  let eventLogCid = toInterfaceContractId @TransferEventsV2.EventLog emitterCid
+      holdingsChange = emptyHoldingsChange admin [admin, movementMonitor]
+  TransferEventsV2.EventLog_HoldingsChangeResult <-
+    submit admin $ exerciseCmd eventLogCid holdingsChange
+  TransactionTree [ExercisedEvent exercisedEvent] <-
+    submitTree admin $ exerciseCmd eventLogCid holdingsChange
+  -- Daml Script does not downcast an interface exercise's AnyContractId back to
+  -- the template/interface CID. The single-command tree still proves the root
+  -- choice and shape; the ACS query below proves the carrier remains active.
+  exercisedEvent.choice === "EventLog_HoldingsChange"
+  null exercisedEvent.childEvents === True
+  Some exercised <- pure $
+    fromAnyChoice @TransferEventsV2.EventLog @TransferEventsV2.EventLog_HoldingsChange
+      exercisedEvent.argument
+  exercised.observers === [admin, movementMonitor]
+  Some _ <- queryContractId admin emitterCid
+  None <- queryContractId movementMonitor emitterCid
+  [(queriedCid, Some eventView)] <- queryInterface @TransferEventsV2.EventLog admin
+  queriedCid === eventLogCid
+  eventView.admin === admin
+  eventView.meta === usdcMetadata
+
+-- | A holdings change that omits any movement monitor is rejected, so no
+-- emitted holdings change can skip Movement delivery.
+test_transfer_event_emitter_rejects_missing_monitor : Script ()
+test_transfer_event_emitter_rejects_missing_monitor = script do
+  admin <- allocateParty "event-guard-admin"
+  monitorA <- allocateParty "event-guard-movement-monitor-a"
+  monitorB <- allocateParty "event-guard-movement-monitor-b"
+  emitterCid <- submit admin $ createCmd CircleStablecoinTransferEventEmitter with
+    instrumentId = usdcInstrumentId admin
+    movementMonitors = [monitorA, monitorB]
+  let eventLogCid = toInterfaceContractId @TransferEventsV2.EventLog emitterCid
+  submitMustFail admin $ exerciseCmd eventLogCid
+    (emptyHoldingsChange admin [admin])
+  submitMustFail admin $ exerciseCmd eventLogCid
+    (emptyHoldingsChange admin [admin, monitorA])
+  submitMustFail admin $ exerciseCmd eventLogCid
+    (emptyHoldingsChange admin [admin, monitorB])
+  TransferEventsV2.EventLog_HoldingsChangeResult <- submit admin $
+    exerciseCmd eventLogCid (emptyHoldingsChange admin [monitorB, admin, monitorA])
+  pure ()
+
+-- | A monitor update replaces the emitter under its key; the guard then
+-- follows the new list.
+test_transfer_event_emitter_update_monitors : Script ()
+test_transfer_event_emitter_update_monitors = script do
+  admin <- allocateParty "event-update-admin"
+  oldMonitor <- allocateParty "event-update-old-monitor"
+  newMonitor <- allocateParty "event-update-new-monitor"
+  let instrumentId = usdcInstrumentId admin
+  emitterCid <- submit admin $ createCmd CircleStablecoinTransferEventEmitter with
+    instrumentId
+    movementMonitors = [oldMonitor]
+  replacementResult <- submit admin $
+    exerciseCmd emitterCid TransferEventEmitter_UpdateMonitors with
+      newMovementMonitors = [newMonitor]
+  let replacementCid = replacementResult.emitterCid
+  None <- queryContractId admin emitterCid
+  Some (keyedCid, keyed) <-
+    queryByKey @CircleStablecoinTransferEventEmitter admin instrumentId
+  keyedCid === replacementCid
+  keyed.movementMonitors === [newMonitor]
+  let eventLogCid = toInterfaceContractId @TransferEventsV2.EventLog replacementCid
+  submitMustFail admin $ exerciseCmd eventLogCid (emptyHoldingsChange admin [admin])
+  submitMustFail admin $ exerciseCmd eventLogCid (emptyHoldingsChange admin [admin, oldMonitor])
+  TransferEventsV2.EventLog_HoldingsChangeResult <- submit admin $
+    exerciseCmd eventLogCid (emptyHoldingsChange admin [admin, newMonitor])
+  pure ()
+
+-- | Observers are the account parties followed by movement monitors, with
+-- duplicates removed.
+test_movement_observers : Script ()
+test_movement_observers = script do
+  admin <- allocateParty "movement-observers-admin"
+  holder <- allocateParty "movement-observers-holder"
+  provider <- allocateParty "movement-observers-provider"
+  movementMonitor <- allocateParty "movement-observers-movement-monitor"
+  let emitter = CircleStablecoinTransferEventEmitter with
+        instrumentId = usdcInstrumentId admin
+        movementMonitors = [movementMonitor, holder]
+      custody = HoldingV2.Account with
+        owner = Some holder
+        provider = Some provider
+        id = "acct-1"
+  movementObservers emitter (basicAccount holder) ===
+    [holder, movementMonitor]
+  movementObservers emitter custody ===
+    [holder, provider, movementMonitor]
+  movementObservers (emitter with movementMonitors = [])
+    (basicAccount holder) === [holder]
+
+-- | Every admin event is a childless, nonconsuming root exercise, while monitor
+-- updates replace the carrier.
+--
+-- Daml Script's TransactionTree projection does not expose choice observers, so
+-- it cannot directly assert monitor visibility. Compiling every exercised choice
+-- with its explicit observer expression and checking the resulting tree shape is
+-- the strongest IDELedger evidence available here; participant integration must
+-- verify delivery to monitor update streams.
+test_admin_event_emitter_choices_and_monitor_rotation : Script ()
+test_admin_event_emitter_choices_and_monitor_rotation = script do
+  admin <- allocateParty "admin-event-admin"
+  oldMonitor <- allocateParty "admin-event-old-monitor"
+  newMonitor <- allocateParty "admin-event-new-monitor"
+  blocklistMonitor <- allocateParty "admin-event-blocklist-monitor"
+  pauseMonitor <- allocateParty "admin-event-pause-monitor"
+  keyRotationMonitor <- allocateParty "admin-event-key-rotation-monitor"
+  mintConfigMonitor <- allocateParty "admin-event-mint-config-monitor"
+  let instrumentId = usdcInstrumentId admin
+  emitterCid <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+    instrumentId
+    blocklistMonitors = [blocklistMonitor]
+    pauseMonitors = [pauseMonitor]
+    keyRotationMonitors = [keyRotationMonitor]
+    mintConfigMonitors = [mintConfigMonitor]
+
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_MonitorsUpdated with
+    scope = BlocklistScope
+    oldMonitors = [blocklistMonitor]
+    newMonitors = [newMonitor]
+  assertSingleChoice "AdminEvent_MonitorsUpdated" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_SignerKeySet with
+    party = newMonitor
+    keys = ["02abcdef"]
+    threshold = 1
+  assertSingleChoice "AdminEvent_SignerKeySet" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_ControllerConfigured with
+    minterController = oldMonitor
+    minter = newMonitor
+  assertSingleChoice "AdminEvent_ControllerConfigured" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_ControllerRemoved with
+    minterController = oldMonitor
+  assertSingleChoice "AdminEvent_ControllerRemoved" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_MinterConfigured with
+    minter = newMonitor
+    allowance = 100.0
+    minterController = oldMonitor
+  assertSingleChoice "AdminEvent_MinterConfigured" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_MinterAllowanceIncremented with
+    minter = newMonitor
+    increment = 25.0
+    newAllowance = 125.0
+    minterController = oldMonitor
+  assertSingleChoice "AdminEvent_MinterAllowanceIncremented" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_MinterRemoved with
+    minter = newMonitor
+    minterController = oldMonitor
+  assertSingleChoice "AdminEvent_MinterRemoved" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_RoleRotated with
+    role = "pauser"
+    oldParty = oldMonitor
+    newParty = newMonitor
+  assertSingleChoice "AdminEvent_RoleRotated" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_OwnerTransferProposed with
+    currentOwner = oldMonitor
+    proposedOwner = newMonitor
+  assertSingleChoice "AdminEvent_OwnerTransferProposed" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_OwnerTransferAccepted with
+    oldOwner = oldMonitor
+    newOwner = newMonitor
+  assertSingleChoice "AdminEvent_OwnerTransferAccepted" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_OwnerTransferCancelled with
+    cancelledBy = oldMonitor
+    proposedOwner = newMonitor
+  assertSingleChoice "AdminEvent_OwnerTransferCancelled" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_Paused with pauser = oldMonitor
+  assertSingleChoice "AdminEvent_Paused" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_Unpaused with pauser = oldMonitor
+  assertSingleChoice "AdminEvent_Unpaused" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_Blocklisted with
+    target = newMonitor
+    blocklister = oldMonitor
+  assertSingleChoice "AdminEvent_Blocklisted" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_Unblocklisted with
+    target = newMonitor
+    unblocklister = oldMonitor
+  assertSingleChoice "AdminEvent_Unblocklisted" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_MetadataUpdated with
+    newName = "USD Coin"
+    newSymbol = "USDC"
+    newCurrency = "USD"
+  assertSingleChoice "AdminEvent_MetadataUpdated" tree
+  tree <- submitTree admin $ exerciseCmd emitterCid AdminEvent_AllowedRelayersSet with
+    oldAllowedRelayers = [oldMonitor]
+    newAllowedRelayers = [oldMonitor, newMonitor]
+  assertSingleChoice "AdminEvent_AllowedRelayersSet" tree
+
+  None <- queryContractId blocklistMonitor emitterCid
+  scopedResult <- submit admin $
+    exerciseCmd emitterCid AdminEventEmitter_UpdateMonitors with
+      scope = PauseScope
+      newMonitors = [newMonitor]
+  let scopedCid = scopedResult.emitterCid
+  None <- queryContractId admin emitterCid
+  None <- queryContractId newMonitor scopedCid
+  Some (keyedCid, keyedEmitter) <-
+    queryByKey @CircleStablecoinAdminEventEmitter admin instrumentId
+  keyedCid === scopedCid
+  keyedEmitter.instrumentId === instrumentId
+  keyedEmitter.blocklistMonitors === [blocklistMonitor]
+  keyedEmitter.pauseMonitors === [newMonitor]
+  keyedEmitter.keyRotationMonitors === [keyRotationMonitor]
+  keyedEmitter.mintConfigMonitors === [mintConfigMonitor]
+  submitMustFail admin $
+    exerciseCmd scopedCid AdminEventEmitter_UpdateMonitors with
+      scope = AdminScope
+      newMonitors = [newMonitor]
+  -- Movement and supply lists live on their own carriers.
+  submitMustFail admin $
+    exerciseCmd scopedCid AdminEventEmitter_UpdateMonitors with
+      scope = MovementScope
+      newMonitors = [newMonitor]
+  submitMustFail admin $
+    exerciseCmd scopedCid AdminEventEmitter_UpdateMonitors with
+      scope = SupplyScope
+      newMonitors = [newMonitor]
+  -- This checks the admin-controlled replacement flow, not global Canton key
+  -- uniqueness: LF 2.3 keys may have multiple active matches.
+  allKeyed <- queryAllByKey @CircleStablecoinAdminEventEmitter admin instrumentId
+  map fst allKeyed === [scopedCid]

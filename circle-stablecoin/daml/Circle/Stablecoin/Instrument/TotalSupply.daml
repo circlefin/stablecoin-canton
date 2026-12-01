@@ -1,0 +1,110 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | On-ledger stablecoin supply counter and validated pure transitions.
+module Circle.Stablecoin.Instrument.TotalSupply where
+
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+
+-- | Validate addition of a strictly positive amount to circulating supply.
+validateIncrementSupply : Decimal -> Decimal -> Either Text Decimal
+validateIncrementSupply current delta
+  | delta > 0.0 = Right (current + delta)
+  | otherwise = Left "Supply increment must be positive"
+
+-- | Validate subtraction without allowing supply to go negative.
+validateDecrementSupply : Decimal -> Decimal -> Either Text Decimal
+validateDecrementSupply current delta
+  | delta <= 0.0 = Left "Supply decrement must be positive"
+  | current < delta = Left "Insufficient total supply"
+  | otherwise = Right (current - delta)
+
+-- | Add to supply, aborting on validation failure.
+incrementSupply : Decimal -> Decimal -> Decimal
+incrementSupply current delta =
+  either error identity (validateIncrementSupply current delta)
+
+-- | Subtract from supply, aborting on validation failure.
+decrementSupply : Decimal -> Decimal -> Decimal
+decrementSupply current delta =
+  either error identity (validateDecrementSupply current delta)
+
+-- | Result of any choice that replaces the keyed supply singleton.
+data TotalSupply_UpdateResult = TotalSupply_UpdateResult with
+    totalSupplyCid : ContractId CircleStablecoinTotalSupply
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `TotalSupply_Get`.
+data TotalSupply_GetResult = TotalSupply_GetResult with
+    amount : Decimal
+  deriving (Eq, Show, Serializable)
+
+-- | Per-instrument singleton tracking nonnegative circulating supply.
+--
+-- Consuming increment and decrement choices replace the keyed singleton, so
+-- competing supply updates serialize atomically. The read choice is
+-- nonconsuming and does not invalidate the current CID.
+--
+-- Supply monitors are choice observers on increments and decrements, which
+-- also shows them the successor contract, including the monitor list.
+template CircleStablecoinTotalSupply
+  with
+    instrumentId : HoldingV2.InstrumentId
+    amount : Decimal
+    supplyMonitors : [Party]
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    ensure amount >= 0.0
+
+    -- | Increase circulating supply by a strictly positive delta.
+    choice TotalSupply_Increment : TotalSupply_UpdateResult
+      with
+        delta : Decimal
+      observer supplyMonitors
+      controller instrumentId.admin
+      do
+        totalSupplyCid <- create this with amount = incrementSupply amount delta
+        pure TotalSupply_UpdateResult with totalSupplyCid
+
+    -- | Decrease circulating supply without permitting an underflow.
+    choice TotalSupply_Decrement : TotalSupply_UpdateResult
+      with
+        delta : Decimal
+      observer supplyMonitors
+      controller instrumentId.admin
+      do
+        totalSupplyCid <- create this with amount = decrementSupply amount delta
+        pure TotalSupply_UpdateResult with totalSupplyCid
+
+    -- | Replace the supply monitor list without changing the amount.
+    choice TotalSupply_UpdateMonitors : TotalSupply_UpdateResult
+      with
+        newSupplyMonitors : [Party]
+      controller instrumentId.admin
+      do
+        totalSupplyCid <- create this with supplyMonitors = newSupplyMonitors
+        pure TotalSupply_UpdateResult with totalSupplyCid
+
+    -- | Read current circulating supply without replacing the singleton.
+    nonconsuming choice TotalSupply_Get : TotalSupply_GetResult
+      with
+        actor : Party
+      controller actor
+      do pure TotalSupply_GetResult with amount

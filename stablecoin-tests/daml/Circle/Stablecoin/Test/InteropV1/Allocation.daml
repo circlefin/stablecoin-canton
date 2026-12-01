@@ -1,0 +1,819 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | v1 CIP-0112 allocation companion coverage: create a v1 allocation via
+-- our v1 factory interface facet, then observe it through both v1 and v2
+-- interface views and exercise the v1 withdraw bridge.
+module Circle.Stablecoin.Test.InteropV1.Allocation where
+
+import DA.Assert ((===))
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Allocation
+import Circle.Stablecoin.Allocation.Factory
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Test.Allocation.Common
+import Circle.Stablecoin.Test.Common (submitMustFailWithMessage)
+import Splice.Api.Token.AllocationInstructionV1 qualified as AllocationInstructionV1
+import Splice.Api.Token.AllocationV1 qualified as AllocationV1
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV1 qualified as HoldingV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (
+    AnyValue(..),
+    ChoiceContext(..),
+    ExtraArgs(..),
+    emptyChoiceContext,
+    emptyMetadata,
+  )
+import Splice.TokenStandard.Utils (basicAccount, expiresAtToMeta, reasonToMeta, v1HistoryTagAsUnlockV1)
+
+-- | Decode all `CircleStablecoinAllocationV1` payloads created anywhere in
+-- the transaction tree. Useful when the contract is created and consumed
+-- in the same transaction (ExecuteTransfer recreate) so ACS queries can't
+-- see it afterward.
+treeCreatedAllocationV1s :
+  TransactionTree -> [CircleStablecoinAllocationV1]
+treeCreatedAllocationV1s (TransactionTree events) =
+  concatMap eventCreatedAllocationV1s events
+
+eventCreatedAllocationV1s : TreeEvent -> [CircleStablecoinAllocationV1]
+eventCreatedAllocationV1s (CreatedEvent c) = case fromAnyTemplate c.argument of
+  Some tpl -> [tpl]
+  None -> []
+eventCreatedAllocationV1s (ExercisedEvent e) =
+  concatMap eventCreatedAllocationV1s e.childEvents
+
+-- | Build the v1-shape allocation spec used by these tests: authorizer
+-- sends `amount` USDC to `otherside`, single sender-side leg, with a
+-- settlement whose `allocateBefore` sits before `settleBefore`.
+v1SenderAllocationSpec :
+  AllocateFixture ->
+  Party ->
+  Decimal ->
+  AllocationV1.AllocationSpecification
+v1SenderAllocationSpec f otherside amount =
+  let -- Strictly-past `requestedAt` so v1 view round-trip assertions
+      -- distinguish stored `createdAt` from ledger `now`.
+      requestedAt = addRelTime f.now (seconds (-60))
+      allocateBefore = addRelTime f.now (seconds 60)
+      settleBefore = addRelTime f.now (seconds 120)
+  in AllocationV1.AllocationSpecification with
+       settlement = AllocationV1.SettlementInfo with
+         executor = f.executor
+         settlementRef = AllocationV1.Reference with id = "settlement-1"; cid = None
+         requestedAt
+         allocateBefore
+         settleBefore
+         meta = emptyMetadata
+       transferLegId = "leg-1"
+       transferLeg = AllocationV1.TransferLeg with
+         sender = f.authorizer
+         receiver = otherside
+         amount
+         instrumentId = HoldingV1.InstrumentId with
+           id = f.instrumentId.id
+           admin = f.instrumentId.admin
+         meta = emptyMetadata
+
+-- | Exercise `AllocationFactory_Allocate` on the v1 factory facet of our
+-- shared factory template. `f.factoryDisclosure` covers both facets since
+-- they live on the same contract.
+submitV1Allocate :
+  AllocateFixture ->
+  AllocationV1.AllocationSpecification ->
+  [ContractId CircleStablecoinHolding] ->
+  Script AllocationInstructionV1.AllocationInstructionResult
+submitV1Allocate f spec inputs =
+  submit
+    (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    v1AllocateCmd f spec inputs
+
+-- | The v1 Allocate command on its own, for `submitMustFail*` callers.
+v1AllocateCmd :
+  AllocateFixture ->
+  AllocationV1.AllocationSpecification ->
+  [ContractId CircleStablecoinHolding] ->
+  Commands AllocationInstructionV1.AllocationInstructionResult
+v1AllocateCmd f spec inputs =
+  v1AllocateCmdAt f spec spec.settlement.requestedAt inputs
+
+-- | v1 Allocate with the top-level `requestedAt` set independently of
+-- `settlement.requestedAt`. The top-level field is what the bridge forwards
+-- to v2, and therefore what anchors the per-iteration expiry.
+v1AllocateCmdAt :
+  AllocateFixture ->
+  AllocationV1.AllocationSpecification ->
+  Time ->
+  [ContractId CircleStablecoinHolding] ->
+  Commands AllocationInstructionV1.AllocationInstructionResult
+v1AllocateCmdAt f spec requestedAt inputs =
+  exerciseCmd v1FactoryCid AllocationInstructionV1.AllocationFactory_Allocate with
+    expectedAdmin = f.instrumentId.admin
+    allocation = spec
+    requestedAt
+    inputHoldingCids =
+      map (coerceContractId @HoldingV2.Holding @HoldingV1.Holding
+           . toInterfaceContractId) inputs
+    extraArgs = ExtraArgs with
+      context = emptyChoiceContext
+      meta = emptyMetadata
+  where
+    v1FactoryCid = toInterfaceContractId
+      @AllocationInstructionV1.AllocationFactory
+      (coerceContractId @_ @CircleStablecoinAllocationFactory f.factoryIfaceCid)
+
+-- | v1 spec whose `settleBefore` is a year out, so the per-iteration expiry
+-- rather than the settlement deadline is the binding limit.
+v1LongDeadlineSpec :
+  AllocateFixture -> Party -> AllocationV1.AllocationSpecification
+v1LongDeadlineSpec f otherside =
+  let base = v1SenderAllocationSpec f otherside 10.0
+  in base with
+       settlement = base.settlement with
+         settleBefore = addRelTime f.now (days 365)
+
+-- | Allocate a v1 companion with a year-out `settleBefore` and return its v2
+-- interface CID, so the v2-facet settle path can be driven directly.
+setupV1LongDeadlineAllocationV2Facet :
+  AllocateFixture ->
+  Script (ContractId AllocationV2.Allocation, AllocationV1.AllocationSpecification)
+setupV1LongDeadlineAllocationV2Facet f = do
+  funding <- createFunding f 10.0
+  let spec = v1LongDeadlineSpec f f.executor
+  result <- submitV1Allocate f spec [funding]
+  case result.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } ->
+      pure (toInterfaceContractId
+        (fromInterfaceContractId @CircleStablecoinAllocationV1 allocationCid), spec)
+    _ -> abort "expected Completed output for v1 direct allocate"
+
+-- | v1 factory allocate produces a v1 companion allocation whose contract
+-- is queryable through both `AllocationV1.Allocation` and
+-- `AllocationV2.Allocation` interface views, with matching sender / amount /
+-- instrument / executor across the two projections.
+test_v1_allocation_direct_view_roundtrip : Script ()
+test_v1_allocation_direct_view_roundtrip = script do
+  f <- setupAllocateFixture "v1-alloc-direct" False
+  funding <- createFunding f 10.0
+  let spec = v1SenderAllocationSpec f f.executor 10.0
+  result <- submitV1Allocate f spec [funding]
+
+  case result.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } -> do
+      let v1Iface = allocationCid
+          v1CompanionCid = fromInterfaceContractId
+            @CircleStablecoinAllocationV1 allocationCid
+          v2Iface = toInterfaceContractId
+            @AllocationV2.Allocation v1CompanionCid
+      Some v1View <- queryInterfaceContractId f.admin v1Iface
+      Some v2View <- queryInterfaceContractId f.admin v2Iface
+
+      v1View.allocation.transferLeg.sender === f.authorizer
+      v1View.allocation.transferLeg.receiver === f.executor
+      v1View.allocation.transferLeg.amount === 10.0
+      v1View.allocation.settlement.executor === f.executor
+      -- v1 view derives `settlement.requestedAt` from stored `createdAt`.
+      v1View.allocation.settlement.requestedAt === spec.settlement.requestedAt
+      v1View.allocation.settlement.allocateBefore === spec.settlement.allocateBefore
+
+      v2View.allocation.authorizer.owner === Some f.authorizer
+      length v2View.allocation.transferLegSides === 1
+      v2View.createdAt === spec.settlement.requestedAt
+    _ -> assertFail "expected Completed output for v1 direct allocate"
+
+-- | A v1 allocation whose `settleBefore` is far beyond one iteration TTL
+-- still gets `expiresAt` capped at `requestedAt + allocationIterationMaxTtl`,
+-- matching the v2 primary. The v1 view keeps projecting, and its
+-- `settleBefore` still comes from `settlementDeadline` rather than the cap.
+test_v1_allocation_expiry_capped_at_max_ttl : Script ()
+test_v1_allocation_expiry_capped_at_max_ttl = script do
+  f <- setupAllocateFixture "v1-alloc-expiry-cap" False
+  funding <- createFunding f 10.0
+  let spec = v1LongDeadlineSpec f f.executor
+      requestedAt = spec.settlement.requestedAt
+  result <- submitV1Allocate f spec [funding]
+
+  case result.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } -> do
+      let v1CompanionCid =
+            fromInterfaceContractId @CircleStablecoinAllocationV1 allocationCid
+      Some companion <- queryContractId f.admin v1CompanionCid
+      companion.inner.expiresAt ===
+        addRelTime requestedAt allocationIterationMaxTtl
+      -- The v1 projection survives the cap and reports the uncapped deadline,
+      -- while CIP-0112's expiry metadata carries the capped value to v1 wallets.
+      Some v1View <- queryInterfaceContractId f.admin allocationCid
+      v1View.allocation.settlement.settleBefore === spec.settlement.settleBefore
+      v1View.meta === expiresAtToMeta (Some companion.inner.expiresAt) emptyMetadata
+      -- Backing lock shares the capped expiry.
+      authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+      case authorizerHoldings of
+        [(_, lockedHolding)] -> case lockedHolding.lock of
+          Some lock -> lock.expiresAt === Some companion.inner.expiresAt
+          None -> assertFail "expected locked backing for v1 allocation"
+        _ -> assertFail "expected exactly one holding after v1 allocate"
+    _ -> assertFail "expected Completed output for v1 direct allocate"
+
+-- | The point of the cap: admin can reclaim a v1 allocation's locked funding
+-- one iteration TTL after `requestedAt`, without waiting for a `settleBefore`
+-- that may be years out.
+test_v1_allocation_admin_cancel_after_expiry_cap : Script ()
+test_v1_allocation_admin_cancel_after_expiry_cap = script do
+  f <- setupAllocateFixture "v1-alloc-admin-cancel" False
+  funding <- createFunding f 10.0
+  let spec = v1LongDeadlineSpec f f.executor
+  result <- submitV1Allocate f spec [funding]
+
+  case result.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } -> do
+      let v1CompanionCid =
+            fromInterfaceContractId @CircleStablecoinAllocationV1 allocationCid
+          v2Iface = toInterfaceContractId @AllocationV2.Allocation v1CompanionCid
+      -- Recovery lands one TTL after `requestedAt`, far short of settleBefore.
+      let cappedExpiry =
+            addRelTime spec.settlement.requestedAt allocationIterationMaxTtl
+      assertMsg "scenario requires the cap to precede settleBefore"
+        (cappedExpiry < spec.settlement.settleBefore)
+      -- Admin cancel one second before the cap is rejected.
+      setTime (addRelTime cappedExpiry (seconds (-1)))
+      submitMustFailWithMessage
+        "strictly before deadline 'allocation.expiresAt'"
+        (actAs f.admin <> disclose f.stateDisclosure) $
+        exerciseCmd v2Iface AllocationV2.Allocation_Cancel with
+          actors = [f.admin]
+          extraArgs
+      setTime cappedExpiry
+      cResult <- submit
+        (actAs f.admin <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+        exerciseCmd v2Iface AllocationV2.Allocation_Cancel with
+          actors = [f.admin]
+          extraArgs
+      -- Admin expiry is tagged so v1 history parsers can explain the unlock.
+      cResult.meta === v1HistoryTagAsUnlockV1
+        (reasonToMeta "cancelled expired allocation" emptyMetadata)
+      case cResult.output of
+        AllocationV2.AllocationResult_Cancelled -> pure ()
+        _ -> assertFail "expected admin Cancel to succeed after the expiry cap"
+      -- Funding returns to the authorizer unlocked.
+      case TextMap.lookup f.instrumentId.id cResult.authorizerHoldingCids of
+        Some [cid] -> do
+          Some returned <- queryContractId f.authorizer
+            (fromInterfaceContractId @CircleStablecoinHolding cid)
+          returned.amount === 10.0
+          returned.lock === None
+        _ -> assertFail "expected one returned holding for the authorizer"
+    _ -> assertFail "expected Completed output for v1 direct allocate"
+
+-- | The v1 `Allocation_Withdraw` choice on a v1 companion routes through
+-- Splice's `allocationV1_withdrawDefaultImplUsingV2` bridge, which
+-- delegates to our shared `withdrawAllocationCore`. Expect the sender to
+-- see their backing amount returned via `senderHoldingCids`.
+test_v1_allocation_withdraw_returns_funding : Script ()
+test_v1_allocation_withdraw_returns_funding = script do
+  f <- setupAllocateFixture "v1-alloc-withdraw" False
+  funding <- createFunding f 10.0
+  result <- submitV1Allocate f (v1SenderAllocationSpec f f.executor 10.0) [funding]
+
+  case result.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } -> do
+      wResult <- submit
+        (actAs f.authorizer <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+        exerciseCmd allocationCid AllocationV1.Allocation_Withdraw with
+          extraArgs = ExtraArgs with
+            context = emptyChoiceContext
+            meta = emptyMetadata
+      length wResult.senderHoldingCids === 1
+    _ -> assertFail "expected Completed output for v1 direct allocate"
+
+-- | The v1 `Allocation_Cancel` choice on a v1 companion routes through
+-- Splice's `allocationV1_cancelDefaultImplUsingV2` bridge with
+-- `actors = [settlement.executor]`. Delegates to our `cancelAllocationCore`
+-- and returns the backing to the sender.
+test_v1_allocation_cancel_returns_funding : Script ()
+test_v1_allocation_cancel_returns_funding = script do
+  f <- setupAllocateFixture "v1-alloc-cancel" False
+  funding <- createFunding f 10.0
+  result <- submitV1Allocate f (v1SenderAllocationSpec f f.executor 10.0) [funding]
+
+  case result.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } -> do
+      -- v1 Cancel controller = [executor, sender, receiver] (all three).
+      -- Our fixture uses executor as the otherside, so sender = authorizer
+      -- and receiver = executor. Allocation signatory authority covers the
+      -- archive; no admin actor is needed.
+      cResult <- submit
+        (actAs f.authorizer <> actAs f.executor
+          <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+        exerciseCmd allocationCid AllocationV1.Allocation_Cancel with
+          extraArgs = ExtraArgs with
+            context = emptyChoiceContext
+            meta = emptyMetadata
+      length cResult.senderHoldingCids === 1
+    _ -> assertFail "expected Completed output for v1 direct allocate"
+
+-- | End-to-end v1 `Allocation_ExecuteTransfer` interop. Sender companion
+-- is recreated by the impl, receiver allocation is minted by the bridge,
+-- both settle in one batch. Receiver gets one fresh holding sized to the
+-- transfer.
+test_v1_allocation_execute_transfer_via_batch : Script ()
+test_v1_allocation_execute_transfer_via_batch = script do
+  f <- setupAllocateFixture "v1-alloc-execute" False
+  receiver <- allocateParty "v1-alloc-execute-receiver"
+
+  -- v2 settlement factory — the ExecuteTransfer impl resolves it via
+  -- `fetchByKey`, so we create the keyed contract and disclose it to the
+  -- caller party set.
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some settlementFactoryDisclosure <- queryDisclosure f.admin settlementFactoryCid
+
+  -- v1-shape sender allocation (`authorizer` transfers 10 USDC to `receiver`).
+  funding <- createFunding f 10.0
+  submitResult <-
+    submitV1Allocate f (v1SenderAllocationSpec f receiver 10.0) [funding]
+  senderAllocationV1Cid <- case submitResult.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } ->
+      pure allocationCid
+    _ -> abort "expected Completed for the sender allocation"
+
+  -- v1 ExecuteTransfer controller = [executor, sender, receiver].
+  -- The impl resolves both factory CIDs via `fetchByKey` on `instrumentId`
+  -- (both factories are keyed, maintainer = admin, and admin authority
+  -- comes from the companion template's signatory set). Factory
+  -- disclosures still needed so the caller's view can see the fetched
+  -- contracts; blocklist disclosure lets the settle path's `exerciseByKey`
+  -- reach it.
+  (result, tree) <- submitResultAndTree
+    (actAs f.authorizer <> actAs f.executor <> actAs receiver
+      <> disclose f.factoryDisclosure <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure <> disclose f.blocklistDisclosure
+      <> disclose settlementFactoryDisclosure) $
+    exerciseCmd senderAllocationV1Cid
+      AllocationV1.Allocation_ExecuteTransfer with
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = emptyMetadata
+  -- Receiver ends up with a fresh holding for the transferred amount.
+  length result.receiverHoldingCids === 1
+
+  -- Lineage: the recreated `CircleStablecoinAllocationV1` (created and
+  -- consumed in this same batch settle) must point back to the original
+  -- v1 companion CID via `inner.originalAllocationCid`.
+  recreated <- case treeCreatedAllocationV1s tree of
+    [r] -> pure r
+    other -> abort $
+      "expected exactly one recreated CircleStablecoinAllocationV1, got "
+      <> show (length other)
+  recreated.inner.originalAllocationCid ===
+    Some (coerceContractId senderAllocationV1Cid)
+
+-- | The cap is anchored on the top-level `AllocationFactory_Allocate.requestedAt`,
+-- which Splice's v1 bridge forwards to v2 — not on `settlement.requestedAt`.
+-- A stale settlement timestamp with a recent submission still allocates.
+test_v1_allocate_anchors_on_top_level_requested_at : Script ()
+test_v1_allocate_anchors_on_top_level_requested_at = script do
+  f <- setupAllocateFixture "v1-alloc-anchor" False
+  funding <- createFunding f 10.0
+  let base = v1LongDeadlineSpec f f.executor
+      spec = base with
+        settlement = base.settlement with
+          requestedAt = addRelTime f.now (days (-100))
+  result <- submit
+    (actAs f.authorizer <> disclose f.factoryDisclosure
+      <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    v1AllocateCmdAt f spec f.now [funding]
+  case result.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } -> do
+      Some companion <- queryContractId f.admin
+        (fromInterfaceContractId @CircleStablecoinAllocationV1 allocationCid)
+      companion.inner.expiresAt === addRelTime f.now allocationIterationMaxTtl
+    _ -> assertFail "expected Completed with a recent top-level requestedAt"
+
+-- | v1 counterpart of `test_allocate_rejects_backdated_requested_at`: a
+-- `requestedAt` older than one iteration TTL derives an already-past
+-- `expiresAt`, so Allocate aborts even though `settleBefore` is far out.
+test_v1_allocate_rejects_backdated_requested_at : Script ()
+test_v1_allocate_rejects_backdated_requested_at = script do
+  f <- setupAllocateFixture "v1-alloc-backdated" False
+  funding <- createFunding f 10.0
+  let base = v1LongDeadlineSpec f f.executor
+      spec = base with
+        settlement = base.settlement with
+          requestedAt = addRelTime f.now (days (-100))
+  submitMustFailWithMessage
+    "at or past deadline 'allocation.expiresAt'"
+    (actAs f.authorizer <> disclose f.factoryDisclosure
+      <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    v1AllocateCmdAt f spec (addRelTime f.now (days (-100))) [funding]
+
+-- | A v1 companion settles through its v2 facet while the per-iteration
+-- expiry is still ahead of ledger time.
+test_v1_settle_within_iteration_ttl_succeeds : Script ()
+test_v1_settle_within_iteration_ttl_succeeds = script do
+  f <- setupAllocateFixture "v1-settle-grace-ok" False
+  (v2Iface, spec) <- setupV1LongDeadlineAllocationV2Facet f
+  -- One second before `requestedAt + TTL`, well inside the window.
+  setTime (addRelTime
+    (addRelTime spec.settlement.requestedAt allocationIterationMaxTtl)
+    (seconds (-1)))
+  result <- submit
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure) $
+    exerciseCmd v2Iface AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Settled {} -> pure ()
+    _ -> assertFail "expected Settled from the v1 companion's v2 facet"
+
+-- | A v1 companion stays settleable right up to `settleBefore`, past the
+-- point where a refreshed per-iteration expiry would have fallen behind
+-- ledger time. v1 allocations never roll over, so the refresh is skipped
+-- and CIP-0112 5.1 keeps holding.
+test_v1_settle_past_iteration_ttl_succeeds : Script ()
+test_v1_settle_past_iteration_ttl_succeeds = script do
+  f <- setupAllocateFixture "v1-settle-past-ttl" False
+  (v2Iface, spec) <- setupV1LongDeadlineAllocationV2Facet f
+  let requestedAt = spec.settlement.requestedAt
+  -- One second past `requestedAt + 2 * TTL`, where the refresh would abort.
+  setTime (addRelTime
+    (addRelTime (addRelTime requestedAt allocationIterationMaxTtl)
+      allocationIterationMaxTtl)
+    (seconds 1))
+  result <- submit
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure) $
+    exerciseCmd v2Iface AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Settled {} -> pure ()
+    _ -> assertFail "expected Settled past the per-iteration expiry"
+
+-- | v1 ExecuteTransfer stays available for the whole `settleBefore` window,
+-- well past both the per-iteration expiry and its refresh. CIP-0056 requires
+-- the choice to succeed while `settleBefore` has not passed.
+test_v1_execute_transfer_late_in_settle_window_succeeds : Script ()
+test_v1_execute_transfer_late_in_settle_window_succeeds = script do
+  f <- setupAllocateFixture "v1-exec-late" False
+  receiver <- allocateParty "v1-exec-late-receiver"
+  (senderAllocationV1Cid, settlementFactoryDisclosure) <-
+    setupV1LongDeadlineAllocation f receiver
+  Some v1View <- queryInterfaceContractId f.admin senderAllocationV1Cid
+  -- Day 300: past `requestedAt + 2 * TTL`, still inside `settleBefore`.
+  passTime (days 300)
+  assertMsg "scenario requires settleBefore to still be ahead"
+    (v1View.allocation.settlement.settleBefore > addRelTime f.now (days 300))
+  result <- submit (submitV1ExecuteTransfer f receiver settlementFactoryDisclosure) $
+    exerciseCmd senderAllocationV1Cid
+      AllocationV1.Allocation_ExecuteTransfer with
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = emptyMetadata
+  length result.receiverHoldingCids === 1
+
+-- | Shared setup for the v1 ExecuteTransfer deadline tests: a v1 allocation
+-- whose `settleBefore` is a year out, so the binding limit is the
+-- per-iteration expiry rather than the settlement deadline.
+setupV1LongDeadlineAllocation :
+  AllocateFixture ->
+  Party ->
+  Script (ContractId AllocationV1.Allocation, Disclosure)
+setupV1LongDeadlineAllocation f receiver = do
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some settlementFactoryDisclosure <- queryDisclosure f.admin settlementFactoryCid
+  funding <- createFunding f 10.0
+  let spec = v1LongDeadlineSpec f receiver
+  submitResult <- submitV1Allocate f spec [funding]
+  case submitResult.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } ->
+      pure (allocationCid, settlementFactoryDisclosure)
+    _ -> abort "expected Completed for the v1 sender allocation"
+
+submitV1ExecuteTransfer :
+  AllocateFixture -> Party -> Disclosure -> SubmitOptions
+submitV1ExecuteTransfer f receiver settlementFactoryDisclosure =
+  actAs f.authorizer <> actAs f.executor <> actAs receiver
+    <> disclose f.factoryDisclosure <> disclose f.stateDisclosure
+    <> disclose f.emitterDisclosure <> disclose f.blocklistDisclosure
+    <> disclose settlementFactoryDisclosure
+
+-- | v1 ExecuteTransfer mints a receiver allocation anchored on the sender's
+-- `requestedAt`, so it works while that derived expiry is still in the
+-- future even though `settleBefore` is far beyond it.
+test_v1_execute_transfer_within_iteration_ttl_succeeds : Script ()
+test_v1_execute_transfer_within_iteration_ttl_succeeds = script do
+  f <- setupAllocateFixture "v1-exec-ttl-ok" False
+  receiver <- allocateParty "v1-exec-ttl-ok-receiver"
+  (senderAllocationV1Cid, settlementFactoryDisclosure) <-
+    setupV1LongDeadlineAllocation f receiver
+  Some v1View <- queryInterfaceContractId f.admin senderAllocationV1Cid
+  setTime (addRelTime
+    (addRelTime v1View.allocation.settlement.requestedAt allocationIterationMaxTtl)
+    (seconds (-1)))
+  result <- submit (submitV1ExecuteTransfer f receiver settlementFactoryDisclosure) $
+    exerciseCmd senderAllocationV1Cid
+      AllocationV1.Allocation_ExecuteTransfer with
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = emptyMetadata
+  length result.receiverHoldingCids === 1
+
+-- | v1 ExecuteTransfer keeps working past `requestedAt + TTL`. The receiver
+-- allocation the bridge mints is unfunded and settled in the same
+-- transaction, so its expiry is not gated — CIP-0056 requires the choice to
+-- succeed while `settleBefore` is in the future.
+test_v1_execute_transfer_past_iteration_ttl_succeeds : Script ()
+test_v1_execute_transfer_past_iteration_ttl_succeeds = script do
+  f <- setupAllocateFixture "v1-exec-ttl-past" False
+  receiver <- allocateParty "v1-exec-ttl-past-receiver"
+  (senderAllocationV1Cid, settlementFactoryDisclosure) <-
+    setupV1LongDeadlineAllocation f receiver
+  Some v1View <- queryInterfaceContractId f.admin senderAllocationV1Cid
+  let requestedAt = v1View.allocation.settlement.requestedAt
+  -- One second past `requestedAt + TTL`.
+  setTime (addRelTime
+    (addRelTime requestedAt allocationIterationMaxTtl) (seconds 1))
+  result <- submit (submitV1ExecuteTransfer f receiver settlementFactoryDisclosure) $
+    exerciseCmd senderAllocationV1Cid
+      AllocationV1.Allocation_ExecuteTransfer with
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = emptyMetadata
+  length result.receiverHoldingCids === 1
+
+-- | ExecuteTransfer fails at the `fetchByKey` on
+-- `CircleStablecoinAllocationFactory` when the caller hasn't disclosed
+-- that factory. Pins the disclosure contract post the choice-context →
+-- `fetchByKey` migration: the caller must still put the factory in its
+-- view, just via disclosure rather than by supplying a CID.
+test_v1_execute_transfer_rejects_missing_factory_disclosure : Script ()
+test_v1_execute_transfer_rejects_missing_factory_disclosure = script do
+  f <- setupAllocateFixture "v1-exec-no-factory-disc" False
+  receiver <- allocateParty "v1-exec-no-factory-disc-receiver"
+
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some settlementFactoryDisclosure <- queryDisclosure f.admin settlementFactoryCid
+
+  funding <- createFunding f 10.0
+  submitResult <-
+    submitV1Allocate f (v1SenderAllocationSpec f receiver 10.0) [funding]
+  senderAllocationV1Cid <- case submitResult.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } ->
+      pure allocationCid
+    _ -> abort "expected Completed for the sender allocation"
+
+  submitMustFailWithMessage
+    "Could not find contract with given key"
+    (actAs f.authorizer <> actAs f.executor <> actAs receiver
+      <> disclose f.stateDisclosure <> disclose f.emitterDisclosure
+      <> disclose f.blocklistDisclosure
+      <> disclose settlementFactoryDisclosure) $
+    exerciseCmd senderAllocationV1Cid
+      AllocationV1.Allocation_ExecuteTransfer with
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = emptyMetadata
+
+-- | Symmetric to the factory-disclosure test: ExecuteTransfer fails at
+-- the `fetchByKey` on `CircleStablecoinSettlementFactory` when the caller
+-- hasn't disclosed the settlement factory.
+test_v1_execute_transfer_rejects_missing_settlement_factory_disclosure : Script ()
+test_v1_execute_transfer_rejects_missing_settlement_factory_disclosure = script do
+  f <- setupAllocateFixture "v1-exec-no-settle-disc" False
+  receiver <- allocateParty "v1-exec-no-settle-disc-receiver"
+
+  -- Settlement factory created but *not* disclosed to the caller.
+  _ <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+
+  funding <- createFunding f 10.0
+  submitResult <-
+    submitV1Allocate f (v1SenderAllocationSpec f receiver 10.0) [funding]
+  senderAllocationV1Cid <- case submitResult.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } ->
+      pure allocationCid
+    _ -> abort "expected Completed for the sender allocation"
+
+  submitMustFailWithMessage
+    "Could not find contract with given key"
+    (actAs f.authorizer <> actAs f.executor <> actAs receiver
+      <> disclose f.factoryDisclosure <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure <> disclose f.blocklistDisclosure) $
+    exerciseCmd senderAllocationV1Cid
+      AllocationV1.Allocation_ExecuteTransfer with
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = emptyMetadata
+
+-- | Wallets that still send the old `"allocation-factory"` /
+-- `"settlement-factory"` choice-context keys keep working — the impl
+-- reads both factory CIDs via `fetchByKey` and ignores the context.
+-- Pins that stale registry / wallet payloads can't redirect the factory
+-- either (bogus CIDs in the context are silently discarded, not
+-- consulted).
+test_v1_execute_transfer_ignores_stale_choice_context : Script ()
+test_v1_execute_transfer_ignores_stale_choice_context = script do
+  f <- setupAllocateFixture "v1-exec-stale-context" False
+  receiver <- allocateParty "v1-exec-stale-context-receiver"
+
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some settlementFactoryDisclosure <- queryDisclosure f.admin settlementFactoryCid
+
+  -- Bogus CIDs that a compromised wallet or stale registry might send.
+  -- Both are placeholder holdings owned by the authorizer (via
+  -- `createFunding`) — they exist on ledger (so the ChoiceContext values
+  -- are well-formed) but neither is a valid factory CID.
+  bogusFactoryCid <- createFunding f 0.1
+  bogusSettlementCid <- createFunding f 0.1
+  let staleContext = ChoiceContext with
+        values = TextMap.fromList
+          [ ("allocation-factory",
+              AV_ContractId (coerceContractId bogusFactoryCid))
+          , ("settlement-factory",
+              AV_ContractId (coerceContractId bogusSettlementCid))
+          ]
+
+  funding <- createFunding f 10.0
+  submitResult <-
+    submitV1Allocate f (v1SenderAllocationSpec f receiver 10.0) [funding]
+  senderAllocationV1Cid <- case submitResult.output of
+    AllocationInstructionV1.AllocationInstructionResult_Completed { allocationCid } ->
+      pure allocationCid
+    _ -> abort "expected Completed for the sender allocation"
+
+  -- Same submission shape as the happy path — but with the old
+  -- context keys populated. Should succeed identically.
+  (result, _) <- submitResultAndTree
+    (actAs f.authorizer <> actAs f.executor <> actAs receiver
+      <> disclose f.factoryDisclosure <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure <> disclose f.blocklistDisclosure
+      <> disclose settlementFactoryDisclosure) $
+    exerciseCmd senderAllocationV1Cid
+      AllocationV1.Allocation_ExecuteTransfer with
+        extraArgs = ExtraArgs with
+          context = staleContext
+          meta = emptyMetadata
+  -- Asserting the amount, not just the count, pins down that the bogus
+  -- CIDs had no effect on the delivered holding.
+  [receiverHoldingIfaceCid] <- pure result.receiverHoldingCids
+  let receiverHoldingCid =
+        fromInterfaceContractId @CircleStablecoinHolding receiverHoldingIfaceCid
+  Some receiverHolding <- queryContractId receiver receiverHoldingCid
+  receiverHolding.amount === 10.0
+
+-- ============================================================================
+-- v1 companion ensure-clause gating (multi-leg / committed / iterated)
+-- ============================================================================
+
+-- | The v1 companion's `ensure` gates on `canViewAsAllocationV1`, which
+-- rejects allocations with more than one transfer leg. A direct
+-- `CircleStablecoinAllocationV1` create with a multi-leg inner spec
+-- fails at ensure.
+test_v1_companion_rejects_multi_leg : Script ()
+test_v1_companion_rejects_multi_leg = script do
+  f <- setupAllocateFixture "v1-companion-multi-leg" False
+  otherReceiver <- allocateParty "v1-companion-multi-leg-other"
+  let multiLegSpec = (defaultSpec f) with
+        transferLegSides =
+          [ senderLeg (basicAccount f.executor) f.instrumentId.id
+          , customLeg "leg-2" AllocationV2.SenderSide
+              (basicAccount otherReceiver) 5.0 f.instrumentId.id
+          ]
+  -- Direct-template create with a multi-leg spec fails `canViewAsAllocationV1`.
+  let inner = CircleStablecoinAllocation with
+        instrumentId = f.instrumentId
+        settlement = usdcSettlement f.executor
+        allocation = multiLegSpec
+        holdingCids = []
+        createdAt = f.now
+        numIterations = 0
+        originalAllocationCid = None
+        expiresAt = f.now
+        meta = emptyMetadata
+  submitMustFail (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinAllocationV1 with
+      inner
+      allocateBefore = Some (addRelTime f.now (seconds 60))
+
+-- | The v1 companion also rejects committed allocations (v1 has no
+-- concept of `committed`, so any committed allocation is not
+-- v1-projectable).
+test_v1_companion_rejects_committed : Script ()
+test_v1_companion_rejects_committed = script do
+  f <- setupAllocateFixture "v1-companion-committed" False
+  let committedSpec = (defaultSpec f) with
+        committed = True
+        settlementDeadline = Some (addRelTime f.now (seconds 60))
+  let inner = CircleStablecoinAllocation with
+        instrumentId = f.instrumentId
+        settlement = usdcSettlement f.executor
+        allocation = committedSpec
+        holdingCids = []
+        createdAt = f.now
+        numIterations = 0
+        originalAllocationCid = None
+        expiresAt = f.now
+        meta = emptyMetadata
+  submitMustFail (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinAllocationV1 with
+      inner
+      allocateBefore = Some (addRelTime f.now (seconds 60))
+
+-- | The v1 companion rejects iterated allocations
+-- (`nextIterationFunding = Some ...`) — v1 has no iterated settlement
+-- concept, and canViewAsAllocationV1 rejects.
+test_v1_companion_rejects_iterated : Script ()
+test_v1_companion_rejects_iterated = script do
+  f <- setupAllocateFixture "v1-companion-iterated" False
+  let iteratedSpec = (defaultSpec f) with
+        nextIterationFunding =
+          Some (TextMap.fromList [(f.instrumentId.id, 5.0)])
+  let inner = CircleStablecoinAllocation with
+        instrumentId = f.instrumentId
+        settlement = usdcSettlement f.executor
+        allocation = iteratedSpec
+        holdingCids = []
+        createdAt = f.now
+        numIterations = 0
+        originalAllocationCid = None
+        expiresAt = f.now
+        meta = emptyMetadata
+  submitMustFail (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinAllocationV1 with
+      inner
+      allocateBefore = Some (addRelTime f.now (seconds 60))
+
+-- ============================================================================
+-- allocateBefore validation
+-- ============================================================================
+
+-- | v1 factory rejects an `allocateBefore` in the past.
+test_v1_allocate_rejects_past_allocate_before : Script ()
+test_v1_allocate_rejects_past_allocate_before = script do
+  f <- setupAllocateFixture "v1-alloc-past-deadline" False
+  funding <- createFunding f 10.0
+  -- Build a spec whose `allocateBefore` is exactly `now` (i.e. not in the future).
+  let baseSpec = v1SenderAllocationSpec f f.executor 10.0
+      stalespec = baseSpec with
+        settlement = baseSpec.settlement with allocateBefore = f.now
+  let v1FactoryCid = toInterfaceContractId
+        @AllocationInstructionV1.AllocationFactory
+        (coerceContractId @_ @CircleStablecoinAllocationFactory f.factoryIfaceCid)
+  submitMustFail
+    (actAs f.authorizer <> disclose f.factoryDisclosure
+      <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd v1FactoryCid AllocationInstructionV1.AllocationFactory_Allocate with
+      expectedAdmin = f.instrumentId.admin
+      allocation = stalespec
+      requestedAt = f.now
+      inputHoldingCids =
+        map (coerceContractId @HoldingV2.Holding @HoldingV1.Holding
+             . toInterfaceContractId) [funding]
+      extraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+
+-- | The v1 factory fetch validates `expectedAdmin`, as the v1 interface
+-- requires. The v1 allocate path already did, inside Splice's adapter.
+test_v1_public_fetch_rejects_wrong_expected_admin : Script ()
+test_v1_public_fetch_rejects_wrong_expected_admin = script do
+  f <- setupAllocateFixture "v1-fetch-expected-admin" False
+  other <- allocateParty "v1-fetch-other-admin"
+  let v1FactoryCid = toInterfaceContractId
+        @AllocationInstructionV1.AllocationFactory
+        (coerceContractId @_ @CircleStablecoinAllocationFactory f.factoryIfaceCid)
+  submitMustFailWithMessage
+    "arg.expectedAdmin"
+    (actAs f.authorizer <> disclose f.factoryDisclosure) $
+    exerciseCmd v1FactoryCid AllocationInstructionV1.AllocationFactory_PublicFetch with
+      expectedAdmin = other
+      actor = f.authorizer
+  fetched <- submit (actAs f.authorizer <> disclose f.factoryDisclosure) $
+    exerciseCmd v1FactoryCid AllocationInstructionV1.AllocationFactory_PublicFetch with
+      expectedAdmin = f.instrumentId.admin
+      actor = f.authorizer
+  fetched.admin === f.instrumentId.admin

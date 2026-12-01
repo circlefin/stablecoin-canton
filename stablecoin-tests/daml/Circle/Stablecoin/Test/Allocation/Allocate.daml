@@ -1,0 +1,874 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Direct Allocate paths, factory-surface tests, and shape guards on
+-- `CircleStablecoinAllocation`.
+module Circle.Stablecoin.Test.Allocation.Allocate where
+
+import DA.Assert ((===))
+import DA.Optional (isNone, isSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Allocation
+import Circle.Stablecoin.Allocation.Factory
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Test.Allocation.Common
+import Circle.Stablecoin.Test.Common
+  ( submitMustFailWithMessage
+  , usdcInstrumentId
+  , usdcMetadata
+  )
+import Circle.Stablecoin.Test.TransferFactory.Common
+  ( allocateHoldingsChange
+  , assertHoldingsChange
+  , assertNoHoldingsChange
+  )
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.TokenStandard.Utils
+  ( allocationV2_availableActionsDefault
+  , basicAccount
+  , burnAccount
+  , mintAccount
+  )
+
+test_allocation_and_settlement_factory_surfaces : Script ()
+test_allocation_and_settlement_factory_surfaces = script do
+  admin <- allocateParty "allocation-factory-admin"
+  authorizer <- allocateParty "allocation-factory-authorizer"
+  executor <- allocateParty "allocation-factory-executor"
+  provider <- allocateParty "allocation-factory-provider"
+  otherAdmin <- allocateParty "allocation-factory-other-admin"
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  let factory = CircleStablecoinAllocationFactory with instrumentId
+  let settlementFactory = CircleStablecoinSettlementFactory with instrumentId
+  submitMustFail authorizer $ createCmd factory
+  submitMustFail authorizer $ createCmd settlementFactory
+  allocationFactoryCid <- submit admin $ createCmd factory
+  settlementFactoryCid <- submit admin $ createCmd settlementFactory
+  Some (keyedAllocationFactoryCid, _) <-
+    queryByKey @CircleStablecoinAllocationFactory admin instrumentId
+  keyedAllocationFactoryCid === allocationFactoryCid
+  Some (keyedSettlementFactoryCid, _) <-
+    queryByKey @CircleStablecoinSettlementFactory admin instrumentId
+  keyedSettlementFactoryCid === settlementFactoryCid
+
+  Some allocationFactoryDisclosure <- queryDisclosure admin allocationFactoryCid
+  Some settlementFactoryDisclosure <- queryDisclosure admin settlementFactoryCid
+  let allocationFactoryInterfaceCid =
+        toInterfaceContractId @AllocationInstructionV2.AllocationFactory allocationFactoryCid
+  let settlementFactoryInterfaceCid =
+        toInterfaceContractId @AllocationV2.SettlementFactory settlementFactoryCid
+  allocationFactoryView <- submit (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    exerciseCmd allocationFactoryInterfaceCid
+      AllocationInstructionV2.AllocationFactory_PublicFetch with actors = [authorizer]
+  allocationFactoryView === AllocationInstructionV2.AllocationFactoryView with
+    admin
+    meta = usdcMetadata
+  settlementFactoryView <- submit (actAs executor <> disclose settlementFactoryDisclosure) $
+    exerciseCmd settlementFactoryInterfaceCid
+      AllocationV2.SettlementFactory_PublicFetch with actors = [executor]
+  settlementFactoryView === AllocationV2.SettlementFactoryView with
+    admin
+    meta = usdcMetadata
+
+  let settlement = usdcSettlement executor
+  let allocation = usdcAllocationSpec instrumentId authorizer executor now
+  let allocateSettlement settlementArg actors spec =
+        exerciseCmd allocationFactoryInterfaceCid
+          AllocationInstructionV2.AllocationFactory_Allocate with
+            settlement = settlementArg
+            allocation = spec
+            requestedAt = now
+            inputHoldingCids = []
+            extraArgs
+            actors
+  let allocate = allocateSettlement settlement
+  let settleBatch actors legs =
+        exerciseCmd settlementFactoryInterfaceCid
+          AllocationV2.SettlementFactory_SettleBatch with
+            settlement
+            transferLegs = legs
+            allocations = []
+            actors
+            extraArgs
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] allocation
+  submitMustFail (actAs executor <> disclose allocationFactoryDisclosure) $
+    allocate [executor] allocation
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with authorizer = mintAccount)
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with
+      transferLegSides = [senderLeg mintAccount instrumentId.id])
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with authorizer = burnAccount)
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with
+      transferLegSides = [senderLeg burnAccount instrumentId.id])
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with
+      authorizer = mintAccount
+      transferLegSides = [senderLeg burnAccount instrumentId.id])
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with
+      nextIterationFunding = Some (TextMap.fromList [("USDC", 10.0)]))
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with admin = otherAdmin)
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with
+      committed = True
+      settlementDeadline = None)
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocateSettlement (settlement with executors = []) [authorizer] allocation
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with transferLegSides = [])
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with
+      transferLegSides = [senderLeg (basicAccount executor) "EURC"])
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with
+      authorizer = custodyAccount authorizer provider)
+  submitMustFail (actAs authorizer <> disclose allocationFactoryDisclosure) $
+    allocate [authorizer] (allocation with
+      transferLegSides = [senderLeg (custodyAccount executor provider) instrumentId.id])
+  submitMustFail (actAs executor <> disclose settlementFactoryDisclosure) $
+    settleBatch [] []
+  submitMustFail (actAs executor <> disclose settlementFactoryDisclosure) $
+    settleBatch [executor]
+      [ AllocationV2.TransferLeg with
+          transferLegId = "leg-1"
+          sender = basicAccount authorizer
+          receiver = basicAccount executor
+          amount = 10.0
+          instrumentId = instrumentId.id
+          meta = usdcMetadata
+      ]
+  Some _ <- queryContractId admin allocationFactoryCid
+  Some _ <- queryContractId admin settlementFactoryCid
+  pure ()
+
+-- | Create, interface view, and choice coverage.
+test_allocation_create_view_and_fail_closed : Script ()
+test_allocation_create_view_and_fail_closed = script do
+  admin <- allocateParty "allocation-admin"
+  authorizer <- allocateParty "allocation-authorizer"
+  executor <- allocateParty "allocation-executor"
+  outsider <- allocateParty "allocation-outsider"
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  let settlement = usdcSettlement executor
+  let allocationSpec = usdcAllocationSpec instrumentId authorizer executor now
+  holdingCid <- submit (actAs admin <> actAs authorizer) $ createCmd CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount authorizer
+    amount = 10.0
+    lock = None
+  let allocation = CircleStablecoinAllocation with
+        instrumentId
+        settlement
+        allocation = allocationSpec
+        holdingCids = [holdingCid]
+        createdAt = now
+        numIterations = 0
+        originalAllocationCid = None
+        expiresAt = now
+        meta = usdcMetadata
+  allocationCid <- submit (actAs admin <> actAs authorizer) $ createCmd allocation
+  let allocationIfaceCid = toInterfaceContractId @AllocationV2.Allocation allocationCid
+  Some allocationView <-
+    queryInterfaceContractId @AllocationV2.Allocation executor allocationIfaceCid
+  allocationView === AllocationV2.AllocationView with
+    originalAllocationCid = None
+    settlement
+    allocation = allocationSpec
+    holdingCids = [toInterfaceContractId holdingCid]
+    createdAt = now
+    numIterations = 0
+    -- The view widens the stored `Time` to `Optional`; it is not derived
+    -- from `settlementDeadline`.
+    expiresAt = Some now
+    availableActions =
+      allocationV2_availableActionsDefault settlement.executors allocationSpec
+    meta = usdcMetadata
+  outsiderViews <- queryInterface @AllocationV2.Allocation outsider
+  outsiderViews === []
+
+  submitMustFail admin $ createCmd allocation
+  submitMustFail authorizer $ createCmd allocation
+  submitMustFail executor $ createCmd allocation
+  submitMustFail (actAs admin <> actAs authorizer) $ createCmd allocation with
+    allocation = allocationSpec with
+      authorizer = HoldingV2.Account with
+        owner = None
+        provider = None
+        id = ""
+  submitMustFail (actAs admin <> actAs authorizer) $ createCmd allocation with
+    settlement = settlement with executors = []
+  submitMustFail (actAs admin <> actAs authorizer) $ createCmd allocation with
+    allocation = allocationSpec with
+      committed = True
+      settlementDeadline = None
+  otherAdmin <- allocateParty "allocation-other-admin"
+  submitMustFail (actAs admin <> actAs authorizer) $ createCmd allocation with
+    allocation = allocationSpec with admin = otherAdmin
+  -- `nextIterationFunding = Some ...` with our own instrument key is
+  -- permitted at template level (used by iterated settlement); a wrong
+  -- instrument key still fails via `isValidAllocationSpecificationV2`.
+  -- Zero amounts pass at template level and are rejected only at the
+  -- factory (see iteration test scripts).
+  submitMustFail (actAs admin <> actAs authorizer) $ createCmd allocation with
+    allocation = allocationSpec with
+      transferLegSides = []
+      nextIterationFunding = Some (TextMap.fromList [("EURC", 5.0)])
+  submitMustFail (actAs admin <> actAs authorizer) $ createCmd allocation with
+    allocation = allocationSpec with transferLegSides = []
+  submitMustFail (actAs admin <> actAs authorizer) $ createCmd allocation with
+    allocation = allocationSpec with
+      transferLegSides = [senderLeg (basicAccount executor) "EURC"]
+  submitMustFail (actAs admin <> actAs authorizer) $ createCmd allocation with
+    numIterations = -1
+  committedCid <- submit (actAs admin <> actAs authorizer) $ createCmd allocation with
+    allocation = allocationSpec with committed = True
+  Some _ <- queryContractId authorizer committedCid
+
+  submitMustFail (actAs admin <> actAs executor) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [admin, executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  submitMustFail executor $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [executor]
+      extraArgs
+  submitMustFail authorizer $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [authorizer]
+      extraArgs
+  Some _ <- queryContractId authorizer allocationCid
+  pure ()
+
+-- | Custody-shaped accounts on the authorizer or any otherside are rejected at
+-- create time by the template's `ensure` clause.
+test_allocation_rejects_custody_accounts : Script ()
+test_allocation_rejects_custody_accounts = script do
+  admin <- allocateParty "custody-allocation-admin"
+  authorizer <- allocateParty "custody-allocation-authorizer"
+  executor <- allocateParty "custody-allocation-executor"
+  provider <- allocateParty "custody-allocation-provider"
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  let baseSpec = usdcAllocationSpec instrumentId authorizer executor now
+  holdingCid <- submit (actAs admin <> actAs authorizer) $ createCmd CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount authorizer
+    amount = 10.0
+    lock = None
+  let mkAllocation spec = CircleStablecoinAllocation with
+        instrumentId
+        settlement = usdcSettlement executor
+        allocation = spec
+        holdingCids = [holdingCid]
+        createdAt = now
+        numIterations = 0
+        originalAllocationCid = None
+        expiresAt = now
+        meta = usdcMetadata
+  submitMustFail (actAs admin <> actAs authorizer <> actAs provider) $
+    createCmd (mkAllocation (baseSpec with
+      authorizer = custodyAccount authorizer provider))
+  submitMustFail (actAs admin <> actAs authorizer) $
+    createCmd (mkAllocation (baseSpec with
+      transferLegSides = [senderLeg (custodyAccount executor provider) instrumentId.id]))
+
+-- ----------------------------------------------------------------------------
+-- Direct-allocate tests.
+-- ----------------------------------------------------------------------------
+
+test_allocate_direct_completes_with_change : Script ()
+test_allocate_direct_completes_with_change = script do
+  f <- setupAllocateFixture "allocate-direct-change" False
+  fundingCid <- createFunding f 25.0
+  let spec = defaultSpec f
+  (result, tree) <- submitAllocateTree f spec [fundingCid]
+  allocationIfaceCid <- expectCompleted result
+
+  -- Original funding is archived.
+  None <- queryContractId f.authorizer fundingCid
+  -- Locked backing sits with the authorizer, sized to `netOutbound`.
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  let (lockedHoldings, unlockedHoldings) =
+        (filter (\(_, h) -> isSome h.lock) authorizerHoldings,
+          filter (\(_, h) -> isNone h.lock) authorizerHoldings)
+  (lockedCid, lockedHolding) <- case lockedHoldings of
+    [entry] -> pure entry
+    _ -> abort "expected exactly one locked backing holding"
+  (changeCid, changeHolding) <- case unlockedHoldings of
+    [entry] -> pure entry
+    _ -> abort "expected exactly one unlocked change holding"
+  lockedHolding.account === basicAccount f.authorizer
+  lockedHolding.amount === 10.0
+  lockedHolding.instrumentId === f.instrumentId
+  let settlement = usdcSettlement f.executor
+  case lockedHolding.lock of
+    Some lock -> do
+      lock.holders === [f.executor]
+      lock.expiresAt === Some (addRelTime f.now (seconds 60))
+      lock.expiresAfter === None
+      lock.context === Some settlement.id
+    None -> abort "expected backing holding to be locked"
+  changeHolding.account === basicAccount f.authorizer
+  changeHolding.amount === 15.0
+
+  -- authorizerChangeCids surface reports the unlocked change under instrument id.
+  TextMap.lookup f.instrumentId.id result.authorizerChangeCids ===
+    Some [toInterfaceContractId @HoldingV2.Holding changeCid]
+
+  -- The interface CID resolves back to a matching allocation view.
+  Some allocationView <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  allocationView.allocation === spec
+  allocationView.settlement === settlement
+  allocationView.numIterations === 0
+  allocationView.holdingCids === [toInterfaceContractId @HoldingV2.Holding lockedCid]
+
+  -- Event log covers the archived input plus the locked backing + change.
+  -- `transferLegSides = []` — at lock time no cross-party transfer occurs
+  -- (see `promoteCore` in Allocation/Dispatch.daml). The actual sender-leg event
+  -- fires at settlement time via `settleAllocationCore`.
+  assertHoldingsChange
+    tree
+    (allocateHoldingsChange
+      f.admin
+      f.authorizer
+      [toInterfaceContractId fundingCid]
+      []
+      [ toInterfaceContractId @HoldingV2.Holding lockedCid
+      , toInterfaceContractId @HoldingV2.Holding changeCid
+      ])
+
+-- | `isValidSettlementInfoV2` only requires `executors` to be non-empty
+-- — duplicates pass. `promote` must `dedup` before writing them into
+-- `HoldingV2.Lock.holders`, which CIP-0112 documents as a unique list.
+-- Asserts list equality (not `Set`) so a regression can't hide behind a
+-- set-normalising comparison.
+test_allocate_direct_dedups_lock_holders : Script ()
+test_allocate_direct_dedups_lock_holders = script do
+  f <- setupAllocateFixture "allocate-direct-dedup" False
+  fundingCid <- createFunding f 10.0
+  let settlementWithDups = (usdcSettlement f.executor) with
+        executors = [f.executor, f.executor]
+  (result, _) <- submitResultAndTree
+    (actAs f.authorizer
+      <> disclose f.factoryDisclosure
+      <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = settlementWithDups
+      allocation = defaultSpec f
+      requestedAt = f.now
+      inputHoldingCids = [toInterfaceContractId fundingCid]
+      extraArgs
+      actors = [f.authorizer]
+  _ <- expectCompleted result
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  [(_, lockedHolding)] <- pure authorizerHoldings
+  case lockedHolding.lock of
+    Some lock -> lock.holders === [f.executor]
+    None -> abort "expected locked backing after direct allocate"
+
+-- | `createdAt` and `expiresAt` are anchored on the caller's `requestedAt`,
+-- not on ledger time at promotion. Uses a `requestedAt` in the past and no
+-- `settlementDeadline` so the uncapped TTL is observable.
+test_allocate_direct_anchors_expiry_on_requested_at : Script ()
+test_allocate_direct_anchors_expiry_on_requested_at = script do
+  f <- setupAllocateFixture "allocate-requested-at" False
+  fundingCid <- createFunding f 10.0
+  let requestedAt = addRelTime f.now (seconds (-3600))
+      spec = (defaultSpec f) with settlementDeadline = None
+  (result, _) <- submitResultAndTree
+    (actAs f.authorizer
+      <> disclose f.factoryDisclosure
+      <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = spec
+      requestedAt
+      inputHoldingCids = [toInterfaceContractId fundingCid]
+      extraArgs
+      actors = [f.authorizer]
+  allocationIfaceCid <- expectCompleted result
+  Some inner <- queryContractId f.authorizer
+    (fromInterfaceContractId @CircleStablecoinAllocation allocationIfaceCid)
+  inner.createdAt === requestedAt
+  inner.expiresAt === addRelTime requestedAt allocationIterationMaxTtl
+  -- The backing lock shares the same expiry.
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  case authorizerHoldings of
+    [(_, lockedHolding)] -> case lockedHolding.lock of
+      Some lock -> lock.expiresAt === Some inner.expiresAt
+      None -> abort "expected locked backing after direct allocate"
+    _ -> abort "expected exactly one holding after exact-input allocation"
+
+-- | Exact-input allocation locks the backing, returns no change, and emits
+-- an `EventLog_HoldingsChange` for the archived input and the sole locked
+-- backing output.
+test_allocate_direct_completes_without_change : Script ()
+test_allocate_direct_completes_without_change = script do
+  f <- setupAllocateFixture "allocate-direct-exact" False
+  fundingCid <- createFunding f 10.0
+  (result, tree) <- submitAllocateTree f (defaultSpec f) [fundingCid]
+  _ <- expectCompleted result
+  None <- queryContractId f.authorizer fundingCid
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  (backingCid, backingHolding) <- case authorizerHoldings of
+    [entry] -> pure entry
+    _ -> abort "expected exactly one holding after exact-input allocation"
+  backingHolding.amount === 10.0
+  isSome backingHolding.lock === True
+  TextMap.toList result.authorizerChangeCids === []
+
+  -- `transferLegSides = []` at lock time — see the change-with-change test above.
+  assertHoldingsChange
+    tree
+    (allocateHoldingsChange
+      f.admin
+      f.authorizer
+      [toInterfaceContractId fundingCid]
+      []
+      [toInterfaceContractId @HoldingV2.Holding backingCid])
+
+-- | A net-zero allocation creates an allocation with no locked backing,
+-- ignores any provided input holdings, and — since no Holdings were archived
+-- or created — emits no `EventLog_HoldingsChange`.
+test_allocate_direct_net_zero_no_backing : Script ()
+test_allocate_direct_net_zero_no_backing = script do
+  f <- setupAllocateFixture "allocate-direct-netzero" False
+  otherside <- allocateParty "allocate-direct-netzero-otherside"
+  -- Sender and receiver legs of equal amount cancel to netOutbound = 0.
+  let spec = (defaultSpec f) with
+        transferLegSides =
+          [ customLeg "out" AllocationV2.SenderSide
+              (basicAccount otherside) 5.0 f.instrumentId.id
+          , customLeg "in" AllocationV2.ReceiverSide
+              (basicAccount otherside) 5.0 f.instrumentId.id
+          ]
+  (result, tree) <- submitAllocateTree f spec []
+  allocationIfaceCid <- expectCompleted result
+  Some allocationView <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  allocationView.holdingCids === []
+  TextMap.toList result.authorizerChangeCids === []
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  authorizerHoldings === []
+  assertNoHoldingsChange tree
+
+-- | Paused instrument rejects Allocate before touching authorizer holdings.
+test_allocate_direct_rejects_when_paused : Script ()
+test_allocate_direct_rejects_when_paused = script do
+  f <- setupAllocateFixture "allocate-paused" True
+  fundingCid <- createFunding f 10.0
+  submitAllocateMustFail f (defaultSpec f) [fundingCid]
+  -- Funding untouched.
+  Some _ <- queryContractId f.authorizer fundingCid
+  pure ()
+
+-- | Input holdings owned by a different party are rejected.
+test_allocate_direct_rejects_wrong_holder : Script ()
+test_allocate_direct_rejects_wrong_holder = script do
+  f <- setupAllocateFixture "allocate-wrong-holder" False
+  outsider <- allocateParty "allocate-wrong-holder-outsider"
+  outsiderHoldingCid <- submit (actAs f.admin <> actAs outsider) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = f.instrumentId
+      account = basicAccount outsider
+      amount = 10.0
+      lock = None
+  submitAllocateMustFailAs f outsider (defaultSpec f) [outsiderHoldingCid]
+
+-- | Input holdings that are already locked are rejected.
+test_allocate_direct_rejects_locked_inputs : Script ()
+test_allocate_direct_rejects_locked_inputs = script do
+  f <- setupAllocateFixture "allocate-locked-input" False
+  let lock = HoldingV2.Lock with
+        holders = [f.executor]
+        expiresAt = None
+        expiresAfter = None
+        context = None
+  lockedFundingCid <- submit (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = f.instrumentId
+      account = basicAccount f.authorizer
+      amount = 10.0
+      lock = Some lock
+  submitAllocateMustFail f (defaultSpec f) [lockedFundingCid]
+
+-- | Input holdings whose total is less than `netOutbound` are rejected.
+test_allocate_direct_rejects_insufficient_inputs : Script ()
+test_allocate_direct_rejects_insufficient_inputs = script do
+  f <- setupAllocateFixture "allocate-insufficient" False
+  smallFundingCid <- createFunding f 5.0
+  submitAllocateMustFail f (defaultSpec f) [smallFundingCid]
+  Some _ <- queryContractId f.authorizer smallFundingCid
+  pure ()
+
+-- | Input holdings belonging to a different instrument are rejected.
+test_allocate_direct_rejects_wrong_instrument_input : Script ()
+test_allocate_direct_rejects_wrong_instrument_input = script do
+  f <- setupAllocateFixture "allocate-wrong-instrument" False
+  otherAdmin <- allocateParty "allocate-wrong-instrument-other-admin"
+  let foreignInstrumentId = HoldingV2.InstrumentId with admin = otherAdmin; id = "USDC"
+  foreignFundingCid <- submit (actAs otherAdmin <> actAs f.authorizer) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = foreignInstrumentId
+      account = basicAccount f.authorizer
+      amount = 10.0
+      lock = None
+  submitAllocateMustFailAs f otherAdmin (defaultSpec f) [foreignFundingCid]
+
+-- | Only the authorizer may call Allocate — a proposer whose `actors` list
+-- does not include the account's authorizer is rejected before any
+-- instruction is created.
+test_allocate_non_authorizer_allocate_rejected : Script ()
+test_allocate_non_authorizer_allocate_rejected = script do
+  f <- setupAllocateFixture "allocate-non-authorizer" False
+  proposer <- allocateParty "allocate-non-authorizer-proposer"
+  fundingCid <- createFunding f 10.0
+  Some fundingDisclosure <- queryDisclosure f.admin fundingCid
+  submitMustFail
+    (actAs proposer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure <> disclose fundingDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = defaultSpec f
+      requestedAt = f.now
+      inputHoldingCids = [toInterfaceContractId fundingCid]
+      extraArgs
+      actors = [proposer]
+
+-- | Allocate rejects input holdings that belong to a different account than
+-- the authorizer's.
+test_allocate_rejects_wrong_holder : Script ()
+test_allocate_rejects_wrong_holder = script do
+  f <- setupAllocateFixture "allocate-wrong-holder" False
+  outsider <- allocateParty "allocate-wrong-holder-outsider"
+  outsiderHoldingCid <- submit (actAs f.admin <> actAs outsider) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = f.instrumentId
+      account = basicAccount outsider
+      amount = 10.0
+      lock = None
+  Some outsiderHoldingDisclosure <- queryDisclosure f.admin outsiderHoldingCid
+  submitMustFail
+    (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure <> disclose outsiderHoldingDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = defaultSpec f
+      requestedAt = f.now
+      inputHoldingCids = [toInterfaceContractId outsiderHoldingCid]
+      extraArgs
+      actors = [f.authorizer]
+
+-- | Allocate rejects input holdings that are already locked.
+test_allocate_rejects_locked_inputs : Script ()
+test_allocate_rejects_locked_inputs = script do
+  f <- setupAllocateFixture "allocate-locked-input" False
+  let lock = HoldingV2.Lock with
+        holders = [f.executor]
+        expiresAt = None
+        expiresAfter = None
+        context = None
+  lockedFundingCid <- submit (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = f.instrumentId
+      account = basicAccount f.authorizer
+      amount = 10.0
+      lock = Some lock
+  submitAllocateMustFail f (defaultSpec f) [lockedFundingCid]
+
+-- | Allocate rejects input holdings whose total is less than `netOutbound`.
+test_allocate_rejects_insufficient_inputs : Script ()
+test_allocate_rejects_insufficient_inputs = script do
+  f <- setupAllocateFixture "allocate-insufficient" False
+  smallFundingCid <- createFunding f 5.0
+  submitAllocateMustFail f (defaultSpec f) [smallFundingCid]
+  -- Funding untouched.
+  Some _ <- queryContractId f.authorizer smallFundingCid
+  pure ()
+
+-- | Allocate rejects input holdings belonging to a different instrument.
+test_allocate_rejects_wrong_instrument_input : Script ()
+test_allocate_rejects_wrong_instrument_input = script do
+  f <- setupAllocateFixture "allocate-wrong-instrument" False
+  otherAdmin <- allocateParty "allocate-wrong-instrument-other-admin"
+  let foreignInstrumentId = HoldingV2.InstrumentId with admin = otherAdmin; id = "USDC"
+  foreignFundingCid <- submit (actAs otherAdmin <> actAs f.authorizer) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = foreignInstrumentId
+      account = basicAccount f.authorizer
+      amount = 10.0
+      lock = None
+  submitAllocateMustFail f (defaultSpec f) [foreignFundingCid]
+
+-- | Duplicate input CIDs are rejected before the direct-path `promote`
+-- would double-count in `inputBalance` and attempt to archive the same
+-- contract twice.
+test_allocate_direct_rejects_duplicate_inputs : Script ()
+test_allocate_direct_rejects_duplicate_inputs = script do
+  f <- setupAllocateFixture "allocate-duplicate-inputs" False
+  fundingCid <- createFunding f 10.0
+  submitAllocateMustFail f (defaultSpec f) [fundingCid, fundingCid]
+
+-- | Duplicate input CIDs are rejected (authorizer-path variant).
+test_allocate_rejects_duplicate_inputs_two : Script ()
+test_allocate_rejects_duplicate_inputs_two = script do
+  f <- setupAllocateFixture "allocate-duplicate-inputs-two" False
+  fundingCid <- createFunding f 10.0
+  let dupCid = toInterfaceContractId fundingCid
+  submitMustFail (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = defaultSpec f
+      requestedAt = f.now
+      inputHoldingCids = [dupCid, dupCid]
+      extraArgs
+      actors = [f.authorizer]
+
+-- | actors must be exactly [authorizer]; any extra party is rejected.
+test_allocate_rejects_extra_actors : Script ()
+test_allocate_rejects_extra_actors = script do
+  f <- setupAllocateFixture "allocate-extra-actors" False
+  extra <- allocateParty "allocate-extra-actors-extra"
+  fundingCid <- createFunding f 10.0
+  submitMustFail (actAs f.authorizer <> actAs extra <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = defaultSpec f
+      requestedAt = f.now
+      inputHoldingCids = [toInterfaceContractId fundingCid]
+      extraArgs
+      actors = [f.authorizer, extra]
+
+-- | The admin cannot own a holding, so an allocation funded by or paying the
+-- admin could never settle. Allocate rejects it up front, whichever side the
+-- admin is on, instead of letting settlement abort the whole batch.
+test_allocate_rejects_admin_party : Script ()
+test_allocate_rejects_admin_party = script do
+  f <- setupAllocateFixture "allocate-admin-party" False
+  fundingCid <- createFunding f 10.0
+  let adminLeg side =
+        customLeg "admin-leg" side (basicAccount f.admin) 10.0 f.instrumentId.id
+  submitAllocateMustFailWithMessage "allocation party cannot be the instrument admin" f
+    ((defaultSpec f) with transferLegSides = [adminLeg AllocationV2.SenderSide])
+    [fundingCid]
+  submitAllocateMustFailWithMessage "allocation party cannot be the instrument admin" f
+    ((defaultSpec f) with transferLegSides = [adminLeg AllocationV2.ReceiverSide])
+    [fundingCid]
+  submitMustFailWithMessage "allocation party cannot be the instrument admin"
+    (actAs f.admin <> disclose f.factoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = (defaultSpec f) with authorizer = basicAccount f.admin
+      requestedAt = f.now
+      inputHoldingCids = []
+      extraArgs
+      actors = [f.admin]
+  Some _ <- queryContractId f.authorizer fundingCid
+  pure ()
+
+-- | Direct-path Allocate with multiple unique inputs whose sum exceeds
+-- `netOutbound`. Verifies the shared `promote` helper archives every input,
+-- creates one locked backing sized to `netOutbound`, and returns the delta
+-- as unlocked change.
+test_allocate_direct_multi_input_partial_netting : Script ()
+test_allocate_direct_multi_input_partial_netting = script do
+  f <- setupAllocateFixture "allocate-direct-multi-input" False
+  fundingCidA <- createFunding f 6.0
+  fundingCidB <- createFunding f 9.0
+  -- defaultSpec has netOut = 10.0. Total inputs = 15.0 → backing 10.0 + change 5.0.
+  result <- submitAllocate f (defaultSpec f) [fundingCidA, fundingCidB]
+  _ <- expectCompleted result
+  -- Both inputs archived.
+  None <- queryContractId f.authorizer fundingCidA
+  None <- queryContractId f.authorizer fundingCidB
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  let (lockedHoldings, unlockedHoldings) =
+        (filter (\(_, h) -> isSome h.lock) authorizerHoldings,
+          filter (\(_, h) -> isNone h.lock) authorizerHoldings)
+  case lockedHoldings of
+    [(_, backing)] -> do
+      backing.amount === 10.0
+      backing.account === basicAccount f.authorizer
+    _ -> abort "expected exactly one locked backing holding"
+  case unlockedHoldings of
+    [(_, change)] -> do
+      change.amount === 5.0
+      change.account === basicAccount f.authorizer
+    _ -> abort "expected exactly one unlocked change holding"
+
+-- | Non-authorizer in actors is rejected on a net-zero spec the same as a
+-- positive-outbound spec — the actor check fires before input validation.
+test_allocate_non_authorizer_net_zero_rejected : Script ()
+test_allocate_non_authorizer_net_zero_rejected = script do
+  f <- setupAllocateFixture "allocate-non-authorizer-net-zero" False
+  otherside <- allocateParty "allocate-non-authorizer-net-zero-otherside"
+  fundingCid <- createFunding f 5.0
+  let netZeroSpec = (defaultSpec f) with
+        transferLegSides =
+          [ customLeg "out" AllocationV2.SenderSide
+              (basicAccount otherside) 5.0 f.instrumentId.id
+          , customLeg "in" AllocationV2.ReceiverSide
+              (basicAccount otherside) 5.0 f.instrumentId.id
+          ]
+  submitMustFail
+    (actAs f.executor <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = netZeroSpec
+      requestedAt = f.now
+      inputHoldingCids = [toInterfaceContractId fundingCid]
+      extraArgs
+      actors = [f.executor]
+
+-- | Even at `netOutbound = 0` the input ownership check runs — a stranger's
+-- holding passed as input is rejected before any allocation is created.
+test_allocate_net_zero_rejects_foreign_input : Script ()
+test_allocate_net_zero_rejects_foreign_input = script do
+  f <- setupAllocateFixture "allocate-net-zero-foreign" False
+  stranger <- allocateParty "allocate-net-zero-foreign-stranger"
+  strangerFundingCid <- submit (actAs f.admin <> actAs stranger) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = f.instrumentId
+      account = basicAccount stranger
+      amount = 5.0
+      lock = None
+  Some strangerFundingDisclosure <- queryDisclosure f.admin strangerFundingCid
+  let netZeroSpec = (defaultSpec f) with
+        transferLegSides =
+          [ customLeg "out" AllocationV2.SenderSide
+              (basicAccount stranger) 5.0 f.instrumentId.id
+          , customLeg "in" AllocationV2.ReceiverSide
+              (basicAccount stranger) 5.0 f.instrumentId.id
+          ]
+  submitMustFail
+    (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure <> disclose strangerFundingDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = netZeroSpec
+      requestedAt = f.now
+      inputHoldingCids = [toInterfaceContractId strangerFundingCid]
+      extraArgs
+      actors = [f.authorizer]
+
+-- | Future `requestedAt` values are rejected, mirroring the mint/burn dispatch.
+test_allocate_rejects_future_requested_at : Script ()
+test_allocate_rejects_future_requested_at = script do
+  f <- setupAllocateFixture "allocate-future-requestedAt" False
+  submitMustFail (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = defaultSpec f
+      requestedAt = addRelTime f.now (seconds 1)
+      inputHoldingCids = []
+      extraArgs
+      actors = [f.authorizer]
+
+-- | `settlementDeadline == now` is rejected: `Allocation_Settle` requires
+-- `now < deadline`, so the allocation would be dead on arrival. The spec
+-- carries valid backing so the failure isolates the deadline guard —
+-- otherwise a regression to `>= now` would still fail downstream on
+-- `requireValidInputs`.
+test_allocate_rejects_settlement_deadline_equal_to_now : Script ()
+test_allocate_rejects_settlement_deadline_equal_to_now = script do
+  f <- setupAllocateFixture "allocate-deadline-eq-now" False
+  fundingCid <- createFunding f 10.0
+  let equalNowSpec = (defaultSpec f) with
+        settlementDeadline = Some f.now
+  submitAllocateMustFailWithMessage
+    "at or past deadline 'allocation.settlementDeadline'"
+    f
+    equalNowSpec
+    [fundingCid]
+
+-- | A `requestedAt` far enough in the past that the derived `expiresAt`
+-- lands before the current ledger time is rejected. Without the guard the
+-- allocation is created already expired: admin can Cancel immediately, and
+-- a backdate beyond two TTLs also makes `Allocation_Settle` permanently
+-- fail.
+test_allocate_rejects_backdated_requested_at : Script ()
+test_allocate_rejects_backdated_requested_at = script do
+  f <- setupAllocateFixture "allocate-backdated-requestedAt" False
+  fundingCid <- createFunding f 10.0
+  let spec = (defaultSpec f) with
+        settlementDeadline = Some (addRelTime f.now (seconds 60))
+  submitMustFailWithMessage
+    "at or past deadline 'allocation.expiresAt'"
+    (actAs f.authorizer <> disclose f.factoryDisclosure
+      <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = spec
+      requestedAt = addRelTime f.now (days (-100))
+      inputHoldingCids = [toInterfaceContractId fundingCid]
+      extraArgs
+      actors = [f.authorizer]
+
+-- | A past `settlementDeadline` is rejected at dispatch, before any backing
+-- is locked. Otherwise the resulting locked backing would carry an
+-- already-expired deadline that the authorizer could unilaterally unwind
+-- before Settle. Spec is funded so the failure isolates the deadline guard.
+test_allocate_rejects_past_settlement_deadline : Script ()
+test_allocate_rejects_past_settlement_deadline = script do
+  f <- setupAllocateFixture "allocate-past-deadline" False
+  fundingCid <- createFunding f 10.0
+  passTime (seconds 5)
+  let pastDeadlineSpec = (defaultSpec f) with
+        settlementDeadline = Some f.now  -- five seconds behind current time now
+  submitAllocateMustFailWithMessage
+    "at or past deadline 'allocation.settlementDeadline'"
+    f
+    pastDeadlineSpec
+    [fundingCid]
+
+-- | `extraArgs.meta` propagates onto the created allocation and the result.
+test_allocate_forwards_extra_args_meta : Script ()
+test_allocate_forwards_extra_args_meta = script do
+  f <- setupAllocateFixture "allocate-meta" False
+  fundingCid <- createFunding f 10.0
+  let commandMeta = Metadata with
+        values = TextMap.fromList [("circle-command-id", "allocate-command-id")]
+      correlatingExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = commandMeta
+  result <- submit (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = defaultSpec f
+      requestedAt = f.now
+      inputHoldingCids = [toInterfaceContractId fundingCid]
+      extraArgs = correlatingExtraArgs
+      actors = [f.authorizer]
+  result.meta === commandMeta
+  allocationIfaceCid <- expectCompleted result
+  Some allocationView <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  allocationView.meta === commandMeta

@@ -1,0 +1,85 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Foreign template implementing `AllocationV2.Allocation`. Its package
+-- identity is distinct from `circle-stablecoin`'s, so
+-- `fromInterface @CircleStablecoinAllocation` on a fetched value of this
+-- template returns `None` — modelling the H1 attack (attacker deploys a
+-- separate DAR with a lying view). The settle body creates a
+-- `CircleStablecoinHolding` for the attacker as the concrete impact:
+-- an admin-signed holding minted out of the settlement-factory's
+-- signatory authority.
+module Circle.Stablecoin.Test.Fixtures.ForgedAllocation where
+
+import DA.Map qualified as Map
+
+import Circle.Stablecoin.Holding
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.TokenStandard.Utils (basicAccount)
+
+template ForgedAllocation
+  with
+    admin : Party
+    attacker : Party
+    instrumentId : HoldingV2.InstrumentId
+    createdAt : Time
+    settlement : AllocationV2.SettlementInfo
+    allocation : AllocationV2.AllocationSpecification
+  where
+    signatory attacker
+    observer admin
+
+    interface instance AllocationV2.Allocation for ForgedAllocation where
+      view = AllocationV2.AllocationView with
+        originalAllocationCid = None
+        settlement
+        allocation
+        holdingCids = []
+        createdAt
+        numIterations = 0
+        expiresAt = None
+        availableActions = Map.empty
+        meta = emptyMetadata
+
+      allocation_settleImpl _self _arg = do
+        _ <- create CircleStablecoinHolding with
+          instrumentId
+          account = basicAccount attacker
+          amount = 1000000.0
+          lock = None
+        pure AllocationV2.AllocationResult with
+          output = AllocationV2.AllocationResult_Settled with
+            nextIterationAllocationCid = None
+          authorizerHoldingCids = mempty
+          meta = emptyMetadata
+
+      allocation_cancelImpl _self _arg =
+        pure AllocationV2.AllocationResult with
+          output = AllocationV2.AllocationResult_Cancelled
+          authorizerHoldingCids = mempty
+          meta = emptyMetadata
+
+      allocation_withdrawImpl _self _arg =
+        pure AllocationV2.AllocationResult with
+          output = AllocationV2.AllocationResult_Withdrawn
+          authorizerHoldingCids = mempty
+          meta = emptyMetadata
+
+      allocation_settleExtraObservers _arg = []
+      allocation_cancelExtraObservers _arg = []
+      allocation_withdrawExtraObservers _arg = []

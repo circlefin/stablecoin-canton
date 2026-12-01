@@ -1,0 +1,265 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Relayer allowlist: who may submit an intent, and how that set is rotated.
+module Circle.Stablecoin.Test.Intent.Relayer where
+
+import DA.Assert ((===))
+import DA.List (sort)
+import DA.Set qualified as Set
+import DA.Text qualified as Text
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Common.IntentEncoding (
+    decodeIntentPayload,
+    encodeIntentPayload,
+    maxListElements,
+    payloadSigningDigest,
+  )
+import Circle.Stablecoin.Common.Types
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (usdcInstrumentId)
+import Circle.Stablecoin.Test.Intent.Common
+
+-- | The fixture's relayer is in `allowedRelayers`, so a well-formed intent it
+-- submits still goes through. This is the control for
+-- `test_intent_rejects_non_permitted_relayer`, which submits the same bytes.
+test_intent_accepts_permitted_relayer : Script ()
+test_intent_accepts_permitted_relayer = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "relayer-permitted" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  nextCid <-
+    submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0 [(0, signature)]
+  Some nextState <- queryContractId admin nextCid
+  nextState.paused === True
+  assertNonce admin nextCid pauser 1
+
+-- | The same intent, the same signature, a relayer that is not in the set.
+--
+-- The submission is rejected and the actor's nonce is untouched, so a party
+-- outside the set cannot burn a pre-authorized intent by racing a submission.
+-- The permitted relayer then submits the identical bytes successfully, which
+-- is what makes the rejection attributable to the relayer rather than to
+-- anything wrong with the intent.
+test_intent_rejects_non_permitted_relayer : Script ()
+test_intent_rejects_non_permitted_relayer = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "relayer-rejected" ownerKey.publicKey pauserKey.publicKey
+  intruder <- allocateParty "relayer-rejected-intruder"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  submitIntentMustFailWithMessage "relayer is not permitted"
+    admin intruder stateCid pauser PauseArgs expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid pauser 0
+  nextCid <-
+    submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0 [(0, signature)]
+  assertNonce admin nextCid pauser 1
+
+-- | The relayer is checked before the payload is touched, so bytes that do
+-- not decode at all are still rejected for the relayer.
+--
+-- Every other test here submits a well-formed payload, so a check moved below
+-- the header decode or the signature verification would still pass them all.
+test_intent_relayer_checked_before_decode : Script ()
+test_intent_relayer_checked_before_decode = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, _, _, _, stateCid) <-
+    createIntentState "relayer-before-decode" ownerKey.publicKey pauserKey.publicKey
+  intruder <- allocateParty "relayer-before-decode-intruder"
+  submitPayloadMustFailWithMessage "relayer is not permitted"
+    admin intruder stateCid "00" []
+
+-- | An owner-signed tag-20 intent replaces the set wholesale.
+--
+-- The incoming relayers cannot submit before the rotation and can after; the
+-- outgoing one loses the ability in the same step. The rotation itself is
+-- submitted through the still-permitted relayer, which is why replacing the
+-- set is not circular. The emitted event is checked against the set it
+-- replaced and the stored set, rather than the submitted list.
+test_intent_allowed_relayers_rotation : Script ()
+test_intent_allowed_relayers_rotation = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "relayer-rotation" ownerKey.publicKey pauserKey.publicKey
+  incomingA <- allocateParty "relayer-rotation-incoming-a"
+  incomingB <- allocateParty "relayer-rotation-incoming-b"
+  now <- getTime
+  -- Submitted in the reverse of canonical order, so an event that echoed the
+  -- submitted list would fail the assertion below.
+  let stored = sort [incomingA, incomingB]
+      submitted = reverse stored
+      expiresAt = addRelTime now (seconds 60)
+
+  -- Before the rotation the incoming relayers are not in the set.
+  pauseSignature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  submitIntentMustFailWithMessage "relayer is not permitted"
+    admin incomingA stateCid pauser PauseArgs expiresAt 0 [(0, pauseSignature)]
+
+  let rotation = UpdateAllowedRelayersArgs submitted
+  rotationSignature <- signIntent admin owner ownerKey.privateKey 0 expiresAt rotation
+  rotationTree <- submitIntentTree
+    admin relayer stateCid owner rotation expiresAt 0 [(0, rotationSignature)]
+  assertAllowedRelayersSetEvent rotationTree [relayer] stored
+  Some (rotatedCid, rotatedState) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  rotatedState.allowedRelayers === Set.fromList submitted
+  assertNonce admin rotatedCid owner 1
+
+  -- After the rotation the outgoing relayer is out and the incoming ones are in.
+  submitIntentMustFailWithMessage "relayer is not permitted"
+    admin relayer rotatedCid pauser PauseArgs expiresAt 0 [(0, pauseSignature)]
+  pausedCid <-
+    submitIntent admin incomingB rotatedCid pauser PauseArgs expiresAt 0 [(0, pauseSignature)]
+  Some pausedState <- queryContractId admin pausedCid
+  pausedState.paused === True
+  pausedState.allowedRelayers === Set.fromList submitted
+
+-- | The rotation event reaches no relayer.
+--
+-- A transaction tree is only readable as the submitter, who witnesses every
+-- node under its own exercise, so the carrier the event is exercised on
+-- stands in for the event here: the relayers the event names — the one it
+-- revokes and the one it grants — observe nothing the rotation touches.
+test_intent_allowed_relayers_event_reaches_no_relayer : Script ()
+test_intent_allowed_relayers_event_reaches_no_relayer = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "relayer-event-monitors" ownerKey.publicKey True
+  Some emitterCid <- pure fixture.emitterCid
+  incoming <- allocateParty "relayer-event-monitors-incoming"
+  rotationTree <- submitMonitorsUpdateTree
+    fixture ownerKey.privateKey 0 (UpdateAllowedRelayersArgs [incoming])
+  assertAllowedRelayersSetEvent rotationTree [fixture.relayer] [incoming]
+  None <- queryContractId fixture.relayer emitterCid
+  None <- queryContractId incoming emitterCid
+  pure ()
+
+-- | An empty replacement would leave nobody able to submit any future intent,
+-- including the one that would restore the set, so it is rolled back.
+test_intent_allowed_relayers_rejects_empty_set : Script ()
+test_intent_allowed_relayers_rejects_empty_set = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, owner, _, stateCid) <-
+    createIntentState "relayer-empty" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateAllowedRelayersArgs []
+  signature <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFailWithMessage "allowedRelayers cannot be empty"
+    admin relayer stateCid owner args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid owner 0
+  Some state <- queryContractId admin stateCid
+  state.allowedRelayers === Set.fromList [relayer]
+
+-- | A duplicate party is rejected rather than deduped on the way into the
+-- set, so the same list behaves the same here as it does on a monitor
+-- update instead of being quietly rewritten.
+test_intent_allowed_relayers_rejects_duplicates : Script ()
+test_intent_allowed_relayers_rejects_duplicates = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, owner, _, stateCid) <-
+    createIntentState "relayer-duplicates" ownerKey.publicKey pauserKey.publicKey
+  incoming <- allocateParty "relayer-duplicates-incoming"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateAllowedRelayersArgs [incoming, incoming]
+  signature <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFailWithMessage "newAllowedRelayers contains duplicates"
+    admin relayer stateCid owner args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid owner 0
+  Some state <- queryContractId admin stateCid
+  state.allowedRelayers === Set.fromList [relayer]
+
+-- | Only the owner may rotate the set. A pauser with valid signer keys and a
+-- valid signature over the same arguments is stopped by the role check.
+test_intent_allowed_relayers_rejects_non_owner_actor : Script ()
+test_intent_allowed_relayers_rejects_non_owner_actor = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "relayer-non-owner" ownerKey.publicKey pauserKey.publicKey
+  intruder <- allocateParty "relayer-non-owner-incoming"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateAllowedRelayersArgs [intruder]
+  signature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt args
+  submitIntentMustFailWithMessage "actor has the wrong role for the intent"
+    admin relayer stateCid pauser args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+-- | The new variant round-trips at 0, 1 and 2 elements and at the cap the
+-- decoder enforces. Duplicates are immaterial to a pure round trip: only the
+-- applier rejects them.
+test_intent_allowed_relayers_round_trip : Script ()
+test_intent_allowed_relayers_round_trip = script do
+  admin <- allocateParty "relayer-round-trip-admin"
+  owner <- allocateParty "relayer-round-trip-owner"
+  other <- allocateParty "relayer-round-trip-other"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      roundTrip : IntentArgs -> Script ()
+      roundTrip args =
+        let intent = mkSignedIntent admin owner 0 expiresAt args
+        in decodeIntentPayload (encodeIntentPayload intent) === Right intent
+  roundTrip (UpdateAllowedRelayersArgs [])
+  roundTrip (UpdateAllowedRelayersArgs [owner])
+  roundTrip (UpdateAllowedRelayersArgs [owner, other])
+  roundTrip (UpdateAllowedRelayersArgs (replicate maxListElements owner))
+
+-- | The party list goes through the shared capped list reader, so a declared
+-- count above `maxListElements` is rejected before any element is read.
+--
+-- Pinned by restating the count on a payload whose list is empty: no element
+-- bytes follow it, so a reader that took elements first would run off the end
+-- and report that instead. Getting the count message back is what shows the
+-- cap is checked first.
+test_intent_allowed_relayers_rejects_over_cap_count : Script ()
+test_intent_allowed_relayers_rejects_over_cap_count = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, owner, _, stateCid) <-
+    createIntentState "relayer-over-cap" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  -- The literal count below is this value plus one, big-endian in 4 bytes.
+  maxListElements === 64
+  let expiresAt = addRelTime now (seconds 60)
+      emptyList = encodeIntentPayload
+        (mkSignedIntent admin owner 0 expiresAt (UpdateAllowedRelayersArgs []))
+      overCap =
+        Text.substring 0 (Text.length emptyList - 8) emptyList <> "00000041"
+  decodeIntentPayload overCap
+    === Left ("intent decoding: too many list elements: " <> show (maxListElements + 1))
+
+  -- The same payload through the choice stops at the argument decode, after
+  -- the actor's own signature has been verified, and changes nothing.
+  signature <-
+    secp256k1signWithEcdsaOnly ownerKey.privateKey (payloadSigningDigest overCap)
+  submitPayloadMustFailWithMessage "intent payload rejected"
+    admin relayer stateCid overCap [(0, signature)]
+  assertNonce admin stateCid owner 0

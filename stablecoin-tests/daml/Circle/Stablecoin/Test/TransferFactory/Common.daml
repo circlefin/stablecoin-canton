@@ -1,0 +1,695 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Shared helpers for TransferFactory mint / burn / wrapper tests.
+module Circle.Stablecoin.Test.TransferFactory.Common where
+
+import DA.Assert ((===))
+import DA.Date (Month(..), date)
+import DA.List (dedup)
+import DA.Map qualified as Map
+import DA.Optional (mapOptional)
+import DA.Set qualified as Set
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds, time)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Transfer.MintFactory
+import Circle.Stablecoin.Instrument.MinterState
+import Circle.Stablecoin.Holding.Preapproval
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (
+    createMonitoredTransferEventEmitter,
+    emptyExtraArgs,
+    submitMustFailWithMessage,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Circle.Stablecoin.Instrument.TotalSupply
+import Circle.Stablecoin.Instrument.TransferEventEmitter
+import Circle.Stablecoin.Transfer.Factory
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (ExtraArgs(..), Metadata(..), emptyChoiceContext)
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (basicAccount, burnAccount, mintAccount)
+
+custodyAccount : Party -> Party -> HoldingV2.Account
+custodyAccount owner provider = HoldingV2.Account with
+  owner = Some owner
+  provider = Some provider
+  id = "acct-1"
+
+createBurnInfrastructure :
+  Party ->
+  Party ->
+  Bool ->
+  Set.Set Party ->
+  Set.Set Party ->
+  Decimal ->
+  Script
+    ( ContractId CircleStablecoinTransferFactory
+    , ContractId CircleMintFactory
+    , ContractId CircleStablecoinTotalSupply
+    )
+createBurnInfrastructure admin sender paused blocklist enabled supply = script do
+  owner <- allocateParty "burn-owner"
+  masterMinter <- allocateParty "burn-master-minter"
+  blocklister <- allocateParty "burn-blocklister"
+  unblocklister <- allocateParty "burn-unblocklister"
+  pauser <- allocateParty "burn-pauser"
+  metadataUpdater <- allocateParty "burn-metadata-updater"
+  let instrumentId = usdcInstrumentId admin
+  transferFactoryCid <- submit admin $
+    createCmd CircleStablecoinTransferFactory with instrumentId
+  mintFactoryCid <- submit admin $ createCmd CircleMintFactory with instrumentId
+  supplyCid <- submit admin $ createCmd CircleStablecoinTotalSupply with
+    instrumentId
+    amount = supply
+    supplyMonitors = []
+  _ <- submit admin $ createCmd CircleStablecoinMinterState with
+    instrumentId
+    minter = sender
+    allowance = 0.0
+  _ <- createMonitoredTransferEventEmitter admin instrumentId
+  _ <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner
+    masterMinter
+    blocklister
+    unblocklister
+    pauser
+    metadataUpdater
+    enabledMinters = enabled
+    minterControllers = Map.empty
+    paused
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  _ <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = blocklist
+  pure (transferFactoryCid, mintFactoryCid, supplyCid)
+
+createHoldingWith :
+  Party ->
+  Party ->
+  Decimal ->
+  HoldingV2.InstrumentId ->
+  Optional HoldingV2.Lock ->
+  Script (ContractId CircleStablecoinHolding)
+createHoldingWith admin holder amount instrumentId lock =
+  submit (actAs admin <> actAs holder) $ createCmd CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount holder
+    amount
+    lock
+
+createHolding :
+  Party ->
+  Party ->
+  Decimal ->
+  Script (ContractId CircleStablecoinHolding)
+createHolding admin holder amount =
+  createHoldingWith admin holder amount (usdcInstrumentId admin) None
+
+assertSupply : Party -> Decimal -> Script ()
+assertSupply admin expected = do
+  Some (_, totalSupply) <-
+    queryByKey @CircleStablecoinTotalSupply admin (usdcInstrumentId admin)
+  totalSupply.amount === expected
+
+-- | Every active USDC holding, locked or not, is accounted for by total supply.
+assertSupplyMatchesHoldings : Party -> Script ()
+assertSupplyMatchesHoldings admin = do
+  holdings <- query @CircleStablecoinHolding admin
+  let instrumentId = usdcInstrumentId admin
+      usdcHoldings = filter (\(_, holding) -> holding.instrumentId == instrumentId) holdings
+  assertSupply admin (sum (map ((.amount) . snd) usdcHoldings))
+
+burnTransfer :
+  Party ->
+  Party ->
+  [ContractId CircleStablecoinHolding] ->
+  Decimal ->
+  TransferInstructionV2.Transfer
+burnTransfer admin sender holdingCids amount =
+  TransferInstructionV2.Transfer with
+    sender = basicAccount sender
+    receiver = burnAccount
+    amount
+    instrumentId = usdcInstrumentId admin
+    requestedAt = time (date 1970 Jan 1) 0 0 0
+    executeBefore = time (date 2100 Jan 1) 0 0 0
+    inputHoldingCids = map (toInterfaceContractId @HoldingV2.Holding) holdingCids
+    meta = usdcMetadata
+
+exerciseBurn :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinTransferFactory ->
+  [ContractId CircleStablecoinHolding] ->
+  Decimal ->
+  Script TransferInstructionV2.TransferInstructionResult
+exerciseBurn admin sender factoryCid holdingCids amount = do
+  (result, _) <- exerciseBurnTree admin sender factoryCid holdingCids amount
+  pure result
+
+exerciseBurnTree :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinTransferFactory ->
+  [ContractId CircleStablecoinHolding] ->
+  Decimal ->
+  Script (TransferInstructionV2.TransferInstructionResult, TransactionTree)
+exerciseBurnTree admin sender factoryCid holdingCids amount =
+  submitResultAndTree (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = burnTransfer admin sender holdingCids amount
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+
+mustFailBurn :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinTransferFactory ->
+  [ContractId CircleStablecoinHolding] ->
+  Decimal ->
+  Script ()
+mustFailBurn admin sender factoryCid holdingCids amount = do
+  submitMustFail (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = burnTransfer admin sender holdingCids amount
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+  pure ()
+
+-- | `mustFailBurn` that also pins the reason.
+mustFailBurnWithMessage :
+  Text ->
+  Party ->
+  Party ->
+  ContractId CircleStablecoinTransferFactory ->
+  [ContractId CircleStablecoinHolding] ->
+  Decimal ->
+  Script ()
+mustFailBurnWithMessage needle admin sender factoryCid holdingCids amount = do
+  submitMustFailWithMessage needle (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = burnTransfer admin sender holdingCids amount
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+  pure ()
+
+exerciseMintFactoryBurn :
+  Party ->
+  Party ->
+  ContractId CircleMintFactory ->
+  ContractId CircleStablecoinTransferFactory ->
+  [ContractId CircleStablecoinHolding] ->
+  Decimal ->
+  Script (Optional (ContractId CircleStablecoinHolding))
+exerciseMintFactoryBurn admin minter mintFactoryCid transferFactoryCid holdingCids amount = do
+  (changeCid, _) <-
+    exerciseMintFactoryBurnTree
+      admin minter mintFactoryCid transferFactoryCid holdingCids amount emptyExtraArgs
+  pure changeCid
+
+exerciseMintFactoryBurnTree :
+  Party ->
+  Party ->
+  ContractId CircleMintFactory ->
+  ContractId CircleStablecoinTransferFactory ->
+  [ContractId CircleStablecoinHolding] ->
+  Decimal ->
+  ExtraArgs ->
+  Script (Optional (ContractId CircleStablecoinHolding), TransactionTree)
+exerciseMintFactoryBurnTree
+    admin minter mintFactoryCid transferFactoryCid holdingCids amount extraArgs = do
+  submitters <- mintFactoryBurnSubmitters admin minter mintFactoryCid transferFactoryCid True
+  now <- getTime
+  (burnResult, tree) <- submitResultAndTree submitters $
+    exerciseCmd mintFactoryCid CircleMintFactory_Burn with
+      minter
+      holdingCids
+      amount
+      requestedAt = now
+      executeBefore = addRelTime now (seconds 60)
+      extraArgs
+  pure (burnResult.senderChangeCid, tree)
+
+mintFactoryBurnSubmitters :
+  Party ->
+  Party ->
+  ContractId CircleMintFactory ->
+  ContractId CircleStablecoinTransferFactory ->
+  Bool ->
+  Script SubmitOptions
+mintFactoryBurnSubmitters admin minter mintFactoryCid transferFactoryCid discloseState = do
+  Some (supplyCid, _) <-
+    queryByKey @CircleStablecoinTotalSupply admin (usdcInstrumentId admin)
+  Some (eventEmitterCid, _) <-
+    queryByKey @CircleStablecoinTransferEventEmitter admin (usdcInstrumentId admin)
+  Some (blocklistCid, _) <-
+    queryByKey @CircleStablecoinBlocklist admin (usdcInstrumentId admin)
+  Some mintFactoryDisclosure <- queryDisclosure admin mintFactoryCid
+  Some transferFactoryDisclosure <- queryDisclosure admin transferFactoryCid
+  Some supplyDisclosure <- queryDisclosure admin supplyCid
+  Some eventEmitterDisclosure <- queryDisclosure admin eventEmitterCid
+  Some blocklistDisclosure <- queryDisclosure admin blocklistCid
+  let disclosed =
+        actAs minter
+          <> disclose mintFactoryDisclosure
+          <> disclose transferFactoryDisclosure
+          <> disclose supplyDisclosure
+          <> disclose eventEmitterDisclosure
+          <> disclose blocklistDisclosure
+  if discloseState then do
+    Some (stateCid, _) <-
+      queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+    Some stateDisclosure <- queryDisclosure admin stateCid
+    pure (disclosed <> disclose stateDisclosure)
+  else
+    pure disclosed
+-- | Create every active contract needed to process a mint.
+bootstrapMint :
+  Party ->
+  Party ->
+  Party ->
+  Decimal ->
+  Bool ->
+  Set.Set Party ->
+  Set.Set Party ->
+  Script
+    ( ContractId CircleStablecoinTransferFactory
+    , ContractId CircleMintFactory
+    , ContractId CircleStablecoinState
+    , ContractId CircleStablecoinMinterState
+    , ( ContractId CircleStablecoinTotalSupply
+      , ContractId CircleStablecoinHoldingPreapproval
+      , ContractId CircleStablecoinTransferEventEmitter
+      )
+    )
+bootstrapMint admin minter recipient allowance paused blocklist enabled = do
+  let instrumentId = usdcInstrumentId admin
+  transferFactoryCid <- submit admin $
+    createCmd CircleStablecoinTransferFactory with instrumentId
+  mintFactoryCid <- submit admin $ createCmd CircleMintFactory with instrumentId
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner = admin
+    masterMinter = admin
+    blocklister = admin
+    unblocklister = admin
+    pauser = admin
+    metadataUpdater = admin
+    enabledMinters = enabled
+    minterControllers = Map.empty
+    paused
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  _ <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = blocklist
+  minterStateCid <- submit admin $ createCmd CircleStablecoinMinterState with
+    instrumentId
+    minter
+    allowance
+  supplyCid <- submit admin $ createCmd CircleStablecoinTotalSupply with
+    instrumentId
+    amount = 0.0
+    supplyMonitors = []
+  preapprovalCid <- submit (actAs admin <> actAs recipient) $
+    createCmd CircleStablecoinHoldingPreapproval with instrumentId; receiver = recipient
+  (eventEmitterCid, _) <- createMonitoredTransferEventEmitter admin instrumentId
+  pure
+    ( transferFactoryCid
+    , mintFactoryCid
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    )
+
+-- | Build the canonical CIP-0112 mint transfer used by direct factory tests.
+mintTransfer :
+  HoldingV2.InstrumentId ->
+  Party ->
+  Time ->
+  TransferInstructionV2.Transfer
+mintTransfer instrumentId recipient requestedAt =
+  mintTransferAmount instrumentId recipient requestedAt 10.0
+
+mintTransferAmount :
+  HoldingV2.InstrumentId ->
+  Party ->
+  Time ->
+  Decimal ->
+  TransferInstructionV2.Transfer
+mintTransferAmount instrumentId recipient requestedAt amount = TransferInstructionV2.Transfer with
+  sender = mintAccount
+  receiver = basicAccount recipient
+  amount
+  instrumentId
+  requestedAt
+  executeBefore = addRelTime requestedAt (seconds 60)
+  inputHoldingCids = []
+  meta = usdcMetadata
+
+maxNumeric10 : Decimal
+maxNumeric10 = 9999999999999999999999999999.9999999999
+
+requireDisclosure : Template t => Party -> ContractId t -> Script Disclosure
+requireDisclosure party cid = do
+  Some disclosure <- queryDisclosure party cid
+  pure disclosure
+
+createPreapproval :
+  Party -> Party -> HoldingV2.InstrumentId -> Script (ContractId CircleStablecoinHoldingPreapproval)
+createPreapproval admin receiver instrumentId =
+  submit (actAs admin <> actAs receiver) $
+    createCmd CircleStablecoinHoldingPreapproval with instrumentId; receiver
+
+regularTransfer :
+  Party ->
+  Party ->
+  HoldingV2.InstrumentId ->
+  Decimal ->
+  Time ->
+  [ContractId CircleStablecoinHolding] ->
+  TransferInstructionV2.Transfer
+regularTransfer sender receiver instrumentId amount now inputCids =
+  TransferInstructionV2.Transfer with
+    sender = basicAccount sender
+    receiver = basicAccount receiver
+    amount
+    instrumentId
+    requestedAt = now
+    executeBefore = addRelTime now (seconds 60)
+    inputHoldingCids = map (toInterfaceContractId @HoldingV2.Holding) inputCids
+    meta = usdcMetadata
+
+exerciseTransfer :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinTransferFactory ->
+  TransferInstructionV2.Transfer ->
+  ExtraArgs ->
+  Script (TransferInstructionV2.TransferInstructionResult, TransactionTree)
+exerciseTransfer admin sender factoryCid transfer extraArgs =
+  submitResultAndTree (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors = [sender]
+        extraArgs
+
+exerciseJointTransfer :
+  Party ->
+  Party ->
+  Party ->
+  ContractId CircleStablecoinTransferFactory ->
+  TransferInstructionV2.Transfer ->
+  ExtraArgs ->
+  Script (TransferInstructionV2.TransferInstructionResult, TransactionTree)
+exerciseJointTransfer admin sender receiver factoryCid transfer extraArgs =
+  submitResultAndTree (actAs admin <> actAs sender <> actAs receiver) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors = [receiver, sender]
+        extraArgs
+
+mintDisclosures :
+  Party ->
+  ContractId CircleStablecoinTransferFactory ->
+  ContractId CircleStablecoinState ->
+  ContractId CircleStablecoinMinterState ->
+  ContractId CircleStablecoinTotalSupply ->
+  ContractId CircleStablecoinHoldingPreapproval ->
+  ContractId CircleStablecoinTransferEventEmitter ->
+  Script [Disclosure]
+mintDisclosures
+  admin
+  transferFactoryCid
+  stateCid
+  minterStateCid
+  supplyCid
+  preapprovalCid
+  eventEmitterCid = do
+    transferFactoryDisclosure <- requireDisclosure admin transferFactoryCid
+    stateDisclosure <- requireDisclosure admin stateCid
+    minterStateDisclosure <- requireDisclosure admin minterStateCid
+    supplyDisclosure <- requireDisclosure admin supplyCid
+    preapprovalDisclosure <- requireDisclosure admin preapprovalCid
+    eventEmitterDisclosure <- requireDisclosure admin eventEmitterCid
+    Some (blocklistCid, _) <-
+      queryByKey @CircleStablecoinBlocklist admin (usdcInstrumentId admin)
+    blocklistDisclosure <- requireDisclosure admin blocklistCid
+    pure
+      [ transferFactoryDisclosure
+      , stateDisclosure
+      , minterStateDisclosure
+      , supplyDisclosure
+      , preapprovalDisclosure
+      , eventEmitterDisclosure
+      , blocklistDisclosure
+      ]
+
+exerciseMint :
+  Party ->
+  [Disclosure] ->
+  ContractId CircleStablecoinTransferFactory ->
+  TransferInstructionV2.Transfer ->
+  [Party] ->
+  Script TransferInstructionV2.TransferInstructionResult
+exerciseMint minter disclosures transferFactoryCid transfer actors =
+  submit (actAs minter <> discloseMany disclosures) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory transferFactoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors
+        extraArgs = emptyExtraArgs
+
+exerciseMintMustFail :
+  Party ->
+  [Disclosure] ->
+  ContractId CircleStablecoinTransferFactory ->
+  TransferInstructionV2.Transfer ->
+  [Party] ->
+  Script ()
+exerciseMintMustFail minter disclosures transferFactoryCid transfer actors =
+  submitMustFail (actAs minter <> discloseMany disclosures) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory transferFactoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors
+        extraArgs = emptyExtraArgs
+
+-- | `exerciseMintMustFail` that also pins the reason.
+exerciseMintMustFailWithMessage :
+  Text ->
+  Party ->
+  [Disclosure] ->
+  ContractId CircleStablecoinTransferFactory ->
+  TransferInstructionV2.Transfer ->
+  [Party] ->
+  Script ()
+exerciseMintMustFailWithMessage needle minter disclosures transferFactoryCid transfer actors =
+  submitMustFailWithMessage needle (actAs minter <> discloseMany disclosures) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory transferFactoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors
+        extraArgs = emptyExtraArgs
+
+assertMintedHolding :
+  Party ->
+  ContractId HoldingV2.Holding ->
+  Decimal ->
+  Script ()
+assertMintedHolding recipient holdingInterfaceCid amount = do
+  let holdingCid =
+        fromInterfaceContractId @CircleStablecoinHolding holdingInterfaceCid
+  Some holding <- queryContractId recipient holdingCid
+  holding.account === basicAccount recipient
+  holding.amount === amount
+  holding.lock === None
+
+assertAllowanceAndSupply :
+  Party ->
+  Party ->
+  Decimal ->
+  Decimal ->
+  Script ()
+assertAllowanceAndSupply admin minter allowance supply = do
+  let instrumentId = usdcInstrumentId admin
+  Some (_, minterState) <-
+    queryByKey @CircleStablecoinMinterState admin (instrumentId, minter)
+  minterState.allowance === allowance
+  Some (_, totalSupply) <-
+    queryByKey @CircleStablecoinTotalSupply admin instrumentId
+  totalSupply.amount === supply
+treeExercisedArguments : TransactionTree -> [AnyChoice]
+treeExercisedArguments (TransactionTree events) =
+  concatMap eventExercisedArguments events
+
+eventExercisedArguments : TreeEvent -> [AnyChoice]
+eventExercisedArguments (ExercisedEvent event) =
+  event.argument :: concatMap eventExercisedArguments event.childEvents
+eventExercisedArguments (CreatedEvent _) = []
+
+-- | Arguments of every exercise nested under an exercise matching `isRoot`,
+-- excluding the matching exercise itself: what a party that only witnesses
+-- that exercise sees of the transaction's choices.
+exercisedUnder : (AnyChoice -> Bool) -> TransactionTree -> [AnyChoice]
+exercisedUnder isRoot (TransactionTree events) =
+  concatMap (eventExercisedUnder isRoot) events
+
+eventExercisedUnder : (AnyChoice -> Bool) -> TreeEvent -> [AnyChoice]
+eventExercisedUnder isRoot (ExercisedEvent event)
+  | isRoot event.argument = concatMap eventExercisedArguments event.childEvents
+  | otherwise = concatMap (eventExercisedUnder isRoot) event.childEvents
+eventExercisedUnder _ (CreatedEvent _) = []
+
+mintHoldingsChange :
+  Party ->
+  Party ->
+  Party ->
+  [ContractId HoldingV2.Holding] ->
+  Decimal ->
+  Metadata ->
+  TransferEventsV2.EventLog_HoldingsChange
+mintHoldingsChange admin minter recipient outputHoldingCids amount meta =
+  TransferEventsV2.EventLog_HoldingsChange with
+    admin
+    account = basicAccount recipient
+    inputHoldingCids = []
+    transferLegSides =
+      [ TransferEventsV2.TransferLegSide with
+          transferLegId = "mint"
+          side = TransferEventsV2.ReceiverSide
+          otherside = mintAccount
+          amount
+          instrumentId = "USDC"
+          meta
+      ]
+    outputHoldingCids
+    observers = [recipient]
+    extraArgs = ExtraArgs with
+      context = emptyChoiceContext
+      -- Written out rather than reusing the production helper: this key and
+      -- value format are the contract with off-ledger consumers.
+      meta = Metadata with
+        values = TextMap.fromList [("circle.com/minter", partyToText minter)]
+
+burnHoldingsChange :
+  Party ->
+  Party ->
+  [ContractId HoldingV2.Holding] ->
+  Decimal ->
+  Metadata ->
+  [ContractId HoldingV2.Holding] ->
+  TransferEventsV2.EventLog_HoldingsChange
+burnHoldingsChange admin sender inputHoldingCids amount meta outputHoldingCids =
+  TransferEventsV2.EventLog_HoldingsChange with
+    admin
+    account = basicAccount sender
+    inputHoldingCids
+    transferLegSides =
+      [ TransferEventsV2.TransferLegSide with
+          transferLegId = "burn"
+          side = TransferEventsV2.SenderSide
+          otherside = burnAccount
+          amount
+          instrumentId = "USDC"
+          meta
+      ]
+    outputHoldingCids
+    observers = [sender]
+    extraArgs = emptyExtraArgs
+
+-- | Expected `EventLog_HoldingsChange` for a direct-allocate flow: archives
+-- `inputHoldingCids`, produces `outputHoldingCids` (locked backing + change),
+-- and adds the authorizer as observer. Admin already sees the exercise via
+-- being signatory of the `CircleStablecoinTransferEventEmitter`.
+allocateHoldingsChange :
+  Party ->
+  Party ->
+  [ContractId HoldingV2.Holding] ->
+  [TransferEventsV2.TransferLegSide] ->
+  [ContractId HoldingV2.Holding] ->
+  TransferEventsV2.EventLog_HoldingsChange
+allocateHoldingsChange
+    admin authorizer inputHoldingCids transferLegSides outputHoldingCids =
+  TransferEventsV2.EventLog_HoldingsChange with
+    admin
+    account = basicAccount authorizer
+    inputHoldingCids
+    transferLegSides
+    outputHoldingCids
+    observers = [authorizer]
+    extraArgs = emptyExtraArgs
+
+assertHoldingsChange :
+  TransactionTree ->
+  TransferEventsV2.EventLog_HoldingsChange ->
+  Script ()
+assertHoldingsChange tree expected = do
+  Some (_, emitter) <- queryByKey @CircleStablecoinTransferEventEmitter
+    expected.admin (usdcInstrumentId expected.admin)
+  assertMsg "fixture must seed movement monitors"
+    (not (null emitter.movementMonitors))
+  let observers = dedup (expected.observers ++ emitter.movementMonitors)
+  holdingsChangeEvents tree === [expected with observers]
+
+assertNoHoldingsChange : TransactionTree -> Script ()
+assertNoHoldingsChange tree = holdingsChangeEvents tree === []
+
+holdingsChangeEvents :
+  TransactionTree -> [TransferEventsV2.EventLog_HoldingsChange]
+holdingsChangeEvents tree =
+  mapOptional
+    (fromAnyChoice
+      @TransferEventsV2.EventLog
+      @TransferEventsV2.EventLog_HoldingsChange)
+    (treeExercisedArguments tree)
+
+transferFactoryArguments :
+  TransactionTree -> [TransferInstructionV2.TransferFactory_Transfer]
+transferFactoryArguments tree =
+  mapOptional
+    (fromAnyChoice
+      @TransferInstructionV2.TransferFactory
+      @TransferInstructionV2.TransferFactory_Transfer)
+    (treeExercisedArguments tree)

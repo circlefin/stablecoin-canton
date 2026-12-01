@@ -1,0 +1,67 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Instrument-generic CIP-0112 holdings-change event carrier.
+module Circle.Stablecoin.Instrument.TransferEventEmitter where
+
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.TokenStandard.Utils (eventLog_holdingsChangeDefaultImpl)
+
+-- | Result of any choice that replaces the keyed movement event carrier.
+data TransferEventEmitter_UpdateResult = TransferEventEmitter_UpdateResult with
+    emitterCid : ContractId CircleStablecoinTransferEventEmitter
+  deriving (Eq, Show, Serializable)
+
+-- | Long-lived per-instrument implementation of the V2 EventLog interface.
+--
+-- The keyed carrier is never consumed by holdings-change events, allowing mint,
+-- burn, transfer, and settlement transactions to reuse one stable CID. Only a
+-- monitor update replaces it under the same key; holders of a disclosed copy
+-- must refresh it afterwards.
+--
+-- Every holdings change must name all movement monitors as choice observers.
+-- The implementation rejects an event that omits any of them, so every emitted
+-- holdings change reaches the list.
+template CircleStablecoinTransferEventEmitter
+  with
+    instrumentId : HoldingV2.InstrumentId
+    movementMonitors : [Party]
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    -- | Replace the movement monitor list so future holdings changes use it.
+    choice TransferEventEmitter_UpdateMonitors
+      : TransferEventEmitter_UpdateResult
+      with
+        newMovementMonitors : [Party]
+      controller instrumentId.admin
+      do
+        emitterCid <- create this with movementMonitors = newMovementMonitors
+        pure TransferEventEmitter_UpdateResult with emitterCid
+
+    interface instance TransferEventsV2.EventLog for CircleStablecoinTransferEventEmitter where
+      view = TransferEventsV2.EventLogView with
+        admin = instrumentId.admin
+        meta = emptyMetadata
+      eventLog_holdingsChangeImpl self arg = do
+        assertMsg "holdings change must be observed by every movement monitor"
+          (all (`elem` arg.observers) movementMonitors)
+        eventLog_holdingsChangeDefaultImpl instrumentId.admin self arg

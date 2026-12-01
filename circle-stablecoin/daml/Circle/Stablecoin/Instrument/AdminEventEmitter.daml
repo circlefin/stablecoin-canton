@@ -1,0 +1,228 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Auditable stablecoin admin-operation events with least-privilege monitoring.
+module Circle.Stablecoin.Instrument.AdminEventEmitter where
+
+import Circle.Stablecoin.Common.Types (MonitorScope(..), PublicKeyHex)
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+
+-- | Result of every `AdminEvent_*` choice. Empty: the events carry their
+-- payload in the choice argument and return nothing.
+data AdminEventResult = AdminEventResult {}
+  deriving (Eq, Show, Serializable)
+
+-- | Result of any choice that replaces the keyed admin event carrier.
+data AdminEventEmitter_UpdateResult = AdminEventEmitter_UpdateResult with
+    emitterCid : ContractId CircleStablecoinAdminEventEmitter
+  deriving (Eq, Show, Serializable)
+
+-- | Keyed carrier for every admin event associated with one instrument.
+--
+-- Each scoped list is named only as a choice observer on the events of its own
+-- category, so scope parties are not stakeholders of the carrier. Monitor
+-- party IDs are not confidential; see `docs/modules.md`.
+-- Event choices preserve the stable carrier CID. Monitor updates replace the
+-- carrier under the same key.
+--
+-- Movement and supply lists live on their own carriers
+-- (`CircleStablecoinTransferEventEmitter` and `CircleStablecoinTotalSupply`).
+template CircleStablecoinAdminEventEmitter
+  with
+    instrumentId : HoldingV2.InstrumentId
+    blocklistMonitors : [Party]
+    pauseMonitors : [Party]
+    keyRotationMonitors : [Party]
+    mintConfigMonitors : [Party]
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    -- | Replace one admin-scope monitor list. Movement and supply live on other
+    -- carriers, and no carrier holds an admin list.
+    choice AdminEventEmitter_UpdateMonitors
+      : AdminEventEmitter_UpdateResult
+      with
+        scope : MonitorScope
+        newMonitors : [Party]
+      controller instrumentId.admin
+      do
+        emitterCid <- case scope of
+          AdminScope -> abort "admin monitors are not supported"
+          BlocklistScope -> create this with blocklistMonitors = newMonitors
+          PauseScope -> create this with pauseMonitors = newMonitors
+          KeyRotationScope -> create this with keyRotationMonitors = newMonitors
+          MintConfigScope -> create this with mintConfigMonitors = newMonitors
+          MovementScope -> abort "movement monitors are not carried by the admin event emitter"
+          SupplyScope -> abort "supply monitors are not carried by the admin event emitter"
+        pure AdminEventEmitter_UpdateResult with emitterCid
+
+    -- | Record replacement of one monitor list. No monitor observes it, so a
+    -- monitor cannot block its own replacement.
+    nonconsuming choice AdminEvent_MonitorsUpdated : AdminEventResult
+      with
+        scope : MonitorScope
+        oldMonitors : [Party]
+        newMonitors : [Party]
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record an actor's signer-key and threshold configuration.
+    nonconsuming choice AdminEvent_SignerKeySet : AdminEventResult
+      with
+        party : Party
+        keys : [PublicKeyHex]
+        threshold : Int
+      observer keyRotationMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record the binding between a controller and its minter.
+    nonconsuming choice AdminEvent_ControllerConfigured : AdminEventResult
+      with
+        minterController : Party
+        minter : Party
+      observer mintConfigMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record removal of a minter-controller binding.
+    nonconsuming choice AdminEvent_ControllerRemoved : AdminEventResult
+      with
+        minterController : Party
+      observer mintConfigMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record minter enablement or absolute allowance configuration.
+    nonconsuming choice AdminEvent_MinterConfigured : AdminEventResult
+      with
+        minter : Party
+        allowance : Decimal
+        minterController : Party
+      observer mintConfigMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record an allowance increment and resulting allowance.
+    nonconsuming choice AdminEvent_MinterAllowanceIncremented : AdminEventResult
+      with
+        minter : Party
+        increment : Decimal
+        newAllowance : Decimal
+        minterController : Party
+      observer mintConfigMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record minter removal and the controller that authorized it.
+    nonconsuming choice AdminEvent_MinterRemoved : AdminEventResult
+      with
+        minter : Party
+        minterController : Party
+      observer mintConfigMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record a named admin-role rotation.
+    nonconsuming choice AdminEvent_RoleRotated : AdminEventResult
+      with
+        role : Text
+        oldParty : Party
+        newParty : Party
+      observer keyRotationMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record the first step of two-party ownership transfer.
+    nonconsuming choice AdminEvent_OwnerTransferProposed : AdminEventResult
+      with
+        currentOwner : Party
+        proposedOwner : Party
+      observer keyRotationMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record completion of ownership transfer.
+    nonconsuming choice AdminEvent_OwnerTransferAccepted : AdminEventResult
+      with
+        oldOwner : Party
+        newOwner : Party
+      observer keyRotationMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record cancellation of a pending ownership transfer.
+    nonconsuming choice AdminEvent_OwnerTransferCancelled : AdminEventResult
+      with
+        cancelledBy : Party
+        proposedOwner : Party
+      observer keyRotationMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record activation of the global pause.
+    nonconsuming choice AdminEvent_Paused : AdminEventResult
+      with
+        pauser : Party
+      observer pauseMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record removal of the global pause.
+    nonconsuming choice AdminEvent_Unpaused : AdminEventResult
+      with
+        pauser : Party
+      observer pauseMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record addition of a target to the blocklist.
+    nonconsuming choice AdminEvent_Blocklisted : AdminEventResult
+      with
+        target : Party
+        blocklister : Party
+      observer blocklistMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record removal of a target from the blocklist.
+    nonconsuming choice AdminEvent_Unblocklisted : AdminEventResult
+      with
+        target : Party
+        unblocklister : Party
+      observer blocklistMonitors
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record replacement of the set of parties permitted to relay intents.
+    nonconsuming choice AdminEvent_AllowedRelayersSet : AdminEventResult
+      with
+        oldAllowedRelayers : [Party]
+        newAllowedRelayers : [Party]
+      controller instrumentId.admin
+      do pure AdminEventResult
+
+    -- | Record replacement of externally visible token metadata.
+    nonconsuming choice AdminEvent_MetadataUpdated : AdminEventResult
+      with
+        newName : Text
+        newSymbol : Text
+        newCurrency : Text
+      controller instrumentId.admin
+      do pure AdminEventResult

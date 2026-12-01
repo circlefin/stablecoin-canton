@@ -1,0 +1,684 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Two-step owner transfer intent tests (propose / accept / cancel).
+module Circle.Stablecoin.Test.Intent.Ownership where
+
+import DA.Assert ((===))
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.AdminEventEmitter
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (
+    queryBlocklistEntries,
+    usdcInstrumentId,
+  )
+import Circle.Stablecoin.Test.Intent.Common
+import Circle.Stablecoin.Common.Types
+
+test_intent_propose_owner_transfer_registers_pending_owner : Script ()
+test_intent_propose_owner_transfer_registers_pending_owner = script do
+  ownerKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-propose" ownerKey.publicKey True
+  proposedOwner <- allocateParty "owner-propose-new-owner"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [proposedKey.publicKey]; threshold = 1
+      args = ProposeOwnerTransferArgs proposedOwner config
+  signature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner args expiresAt 0 [(0, signature)]
+  assertOwnerTransferProposedEvent tree fixture.ownershipOwner proposedOwner
+  assertSignerKeySetEvent tree proposedOwner config.keys config.threshold
+  Some (nextStateCid, nextState) <- queryByKey @CircleStablecoinState
+    fixture.ownershipAdmin (usdcInstrumentId fixture.ownershipAdmin)
+  None <- queryContractId proposedOwner nextStateCid
+  nextState.owner === fixture.ownershipOwner
+  nextState.pendingOwnerTransfer === Some proposedOwner
+  Map.lookup proposedOwner nextState.authorizedSignerKeys === Some config
+  assertStateNonce nextState fixture.ownershipOwner 1
+  assertStateNonce nextState proposedOwner 0
+
+test_intent_accept_owner_transfer_updates_owner_and_collects_old_keys : Script ()
+test_intent_accept_owner_transfer_updates_owner_and_collects_old_keys = script do
+  ownerKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-accept" ownerKey.publicKey True
+  proposedOwner <- allocateParty "owner-accept-new-owner"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [proposedKey.publicKey]; threshold = 1
+      proposal = ProposeOwnerTransferArgs proposedOwner config
+  proposalSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt proposal
+  proposedStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner proposal expiresAt 0 [(0, proposalSignature)]
+  acceptanceSignature <- signIntent
+    fixture.ownershipAdmin proposedOwner proposedKey.privateKey 0 expiresAt AcceptOwnershipArgs
+  tree <- submitIntentTree
+    fixture.ownershipAdmin fixture.ownershipRelayer proposedStateCid proposedOwner
+    AcceptOwnershipArgs expiresAt 0 [(0, acceptanceSignature)]
+  assertOwnerTransferAcceptedEvent tree fixture.ownershipOwner proposedOwner
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.ownershipAdmin (usdcInstrumentId fixture.ownershipAdmin)
+  nextState.owner === proposedOwner
+  nextState.pendingOwnerTransfer === None
+  Map.lookup fixture.ownershipOwner nextState.authorizedSignerKeys === None
+  Map.lookup proposedOwner nextState.authorizedSignerKeys === Some config
+  assertStateNonce nextState fixture.ownershipOwner 1
+  assertStateNonce nextState proposedOwner 1
+
+test_intent_admin_operations_continue_during_owner_transfer : Script ()
+test_intent_admin_operations_continue_during_owner_transfer = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "owner-pending-admin-operations"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  proposedOwner <- allocateParty "owner-pending-admin-operations-new-owner"
+  blocklistTarget <- allocateParty "owner-pending-admin-operations-target"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      proposedConfig = SignerKeyConfig with
+        keys = [proposedKey.publicKey]
+        threshold = 1
+      proposal = ProposeOwnerTransferArgs proposedOwner proposedConfig
+  proposalSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt proposal
+  proposedStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner
+    proposal expiresAt 0 [(0, proposalSignature)]
+  let metadataUpdate = UpdateMetadataArgs with
+        newName = "Circle Dollar"
+        newSymbol = "USDC2"
+        newCurrency = "USD2"
+  metadataSignature <- signIntent
+    fixture.admin fixture.metadataUpdater metadataUpdaterKey.privateKey
+    0 expiresAt metadataUpdate
+  metadataStateCid <- submitIntent
+    fixture.admin fixture.relayer proposedStateCid fixture.metadataUpdater
+    metadataUpdate expiresAt 0 [(0, metadataSignature)]
+  let blocklist = BlocklistArgs blocklistTarget
+  blocklistSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 1 expiresAt blocklist
+  blocklistedStateCid <- submitIntent
+    fixture.admin fixture.relayer metadataStateCid fixture.owner
+    blocklist expiresAt 1 [(0, blocklistSignature)]
+  Some blocklistedState <- queryContractId fixture.admin blocklistedStateCid
+  blocklistedState.pendingOwnerTransfer === Some proposedOwner
+  blocklistedEntries <-
+    queryBlocklistEntries fixture.admin (usdcInstrumentId fixture.admin)
+  Set.member blocklistTarget blocklistedEntries === True
+  let unblocklist = UnblocklistArgs blocklistTarget
+  unblocklistSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 2 expiresAt unblocklist
+  unblockedStateCid <- submitIntent
+    fixture.admin fixture.relayer blocklistedStateCid fixture.owner
+    unblocklist expiresAt 2 [(0, unblocklistSignature)]
+  Some pendingState <- queryContractId fixture.admin unblockedStateCid
+  pendingState.pendingOwnerTransfer === Some proposedOwner
+  pendingState.metadata.values === TextMap.fromList
+    [ ("name", "Circle Dollar")
+    , ("symbol", "USDC2")
+    , ("currency", "USD2")
+    , ("decimals", "6")
+    , ("circle.com/classification", "stablecoin")
+    ]
+  pendingEntries <-
+    queryBlocklistEntries fixture.admin (usdcInstrumentId fixture.admin)
+  Set.member blocklistTarget pendingEntries === False
+  assertStateNonce pendingState fixture.owner 3
+  assertStateNonce pendingState fixture.metadataUpdater 1
+  acceptanceSignature <- signIntent
+    fixture.admin proposedOwner proposedKey.privateKey
+    0 expiresAt AcceptOwnershipArgs
+  acceptedStateCid <- submitIntent
+    fixture.admin fixture.relayer unblockedStateCid proposedOwner
+    AcceptOwnershipArgs expiresAt 0 [(0, acceptanceSignature)]
+  Some acceptedState <- queryContractId fixture.admin acceptedStateCid
+  acceptedState.owner === proposedOwner
+  acceptedState.pendingOwnerTransfer === None
+  acceptedState.metadata === pendingState.metadata
+  acceptedEntries <-
+    queryBlocklistEntries fixture.admin (usdcInstrumentId fixture.admin)
+  acceptedEntries === pendingEntries
+
+test_intent_accept_controller_transfers_owner_authority : Script ()
+test_intent_accept_controller_transfers_owner_authority = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  controllerKey <- secp256k1generatekeypair
+  targetKey <- secp256k1generatekeypair
+  fixture <- createOwnershipControllerIntentFixture
+    "owner-controller-accept"
+    ownerKey.publicKey
+    masterMinterKey.publicKey
+    controllerKey.publicKey
+  target <- allocateParty "owner-controller-accept-target"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      ownerConfig = SignerKeyConfig with
+        keys = [ownerKey.publicKey]
+        threshold = 1
+      controllerConfig = SignerKeyConfig with
+        keys = [controllerKey.publicKey]
+        threshold = 1
+      proposal = ProposeOwnerTransferArgs
+        fixture.overlapController controllerConfig
+  proposalSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapOwner ownerKey.privateKey
+    0 expiresAt proposal
+  proposedStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer fixture.overlapStateCid
+    fixture.overlapOwner proposal expiresAt 0 [(0, proposalSignature)]
+  acceptanceSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapController controllerKey.privateKey
+    0 expiresAt AcceptOwnershipArgs
+  acceptedStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer proposedStateCid
+    fixture.overlapController AcceptOwnershipArgs expiresAt 0
+    [(0, acceptanceSignature)]
+  Some acceptedState <- queryContractId fixture.overlapAdmin acceptedStateCid
+  acceptedState.owner === fixture.overlapController
+  acceptedState.pendingOwnerTransfer === None
+  Map.lookup fixture.overlapController acceptedState.authorizedSignerKeys ===
+    Some controllerConfig
+  Map.lookup fixture.overlapOwner acceptedState.authorizedSignerKeys ===
+    Some ownerConfig
+  assertStateNonce acceptedState fixture.overlapOwner 1
+  assertStateNonce acceptedState fixture.overlapController 1
+  let ownerOnlyIntent = SetAuthorizedSignerKeyArgs
+        target [targetKey.publicKey] 1
+  oldOwnerSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapOwner ownerKey.privateKey
+    1 expiresAt ownerOnlyIntent
+  submitIntentMustFail
+    fixture.overlapAdmin fixture.overlapRelayer acceptedStateCid
+    fixture.overlapOwner ownerOnlyIntent expiresAt 1 [(0, oldOwnerSignature)]
+  Some unchangedState <- queryContractId fixture.overlapAdmin acceptedStateCid
+  Map.lookup target unchangedState.authorizedSignerKeys === None
+  assertStateNonce unchangedState fixture.overlapOwner 1
+  newOwnerSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapController controllerKey.privateKey
+    1 expiresAt ownerOnlyIntent
+  nextStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer acceptedStateCid
+    fixture.overlapController ownerOnlyIntent expiresAt 1 [(0, newOwnerSignature)]
+  Some nextState <- queryContractId fixture.overlapAdmin nextStateCid
+  nextState.owner === fixture.overlapController
+  Map.lookup target nextState.authorizedSignerKeys === Some
+    (SignerKeyConfig with keys = [targetKey.publicKey]; threshold = 1)
+  assertStateNonce nextState fixture.overlapOwner 1
+  assertStateNonce nextState fixture.overlapController 2
+
+test_intent_cancel_owner_transfer_by_pending_owner_collects_keys : Script ()
+test_intent_cancel_owner_transfer_by_pending_owner_collects_keys = script do
+  ownerKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-cancel" ownerKey.publicKey True
+  proposedOwner <- allocateParty "owner-cancel-new-owner"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [proposedKey.publicKey]; threshold = 1
+      proposal = ProposeOwnerTransferArgs proposedOwner config
+  proposalSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt proposal
+  proposedStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner proposal expiresAt 0 [(0, proposalSignature)]
+  cancelSignature <- signIntent
+    fixture.ownershipAdmin proposedOwner proposedKey.privateKey 0 expiresAt CancelOwnerTransferArgs
+  tree <- submitIntentTree
+    fixture.ownershipAdmin fixture.ownershipRelayer proposedStateCid proposedOwner
+    CancelOwnerTransferArgs expiresAt 0 [(0, cancelSignature)]
+  assertOwnerTransferCancelledEvent tree proposedOwner proposedOwner
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.ownershipAdmin (usdcInstrumentId fixture.ownershipAdmin)
+  nextState.owner === fixture.ownershipOwner
+  nextState.pendingOwnerTransfer === None
+  Map.lookup proposedOwner nextState.authorizedSignerKeys === None
+  assertStateNonce nextState proposedOwner 1
+
+test_intent_cancel_owner_transfer_by_owner_collects_keys : Script ()
+test_intent_cancel_owner_transfer_by_owner_collects_keys = script do
+  ownerKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-cancel-current" ownerKey.publicKey True
+  proposedOwner <- allocateParty "owner-cancel-current-new-owner"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [proposedKey.publicKey]; threshold = 1
+      proposal = ProposeOwnerTransferArgs proposedOwner config
+  proposalSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt proposal
+  proposedStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner proposal expiresAt 0 [(0, proposalSignature)]
+  cancelSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 1 expiresAt CancelOwnerTransferArgs
+  tree <- submitIntentTree
+    fixture.ownershipAdmin fixture.ownershipRelayer proposedStateCid fixture.ownershipOwner
+    CancelOwnerTransferArgs expiresAt 1 [(0, cancelSignature)]
+  assertOwnerTransferCancelledEvent tree fixture.ownershipOwner proposedOwner
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.ownershipAdmin (usdcInstrumentId fixture.ownershipAdmin)
+  nextState.owner === fixture.ownershipOwner
+  nextState.pendingOwnerTransfer === None
+  Map.lookup proposedOwner nextState.authorizedSignerKeys === None
+  assertStateNonce nextState fixture.ownershipOwner 2
+
+test_intent_propose_owner_transfer_replaces_pending_owner : Script ()
+test_intent_propose_owner_transfer_replaces_pending_owner = script do
+  ownerKey <- secp256k1generatekeypair
+  firstKey <- secp256k1generatekeypair
+  secondKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-replace" ownerKey.publicKey True
+  firstOwner <- allocateParty "owner-replace-first"
+  secondOwner <- allocateParty "owner-replace-second"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      firstConfig = SignerKeyConfig with keys = [firstKey.publicKey]; threshold = 1
+      secondConfig = SignerKeyConfig with keys = [secondKey.publicKey]; threshold = 1
+      firstProposal = ProposeOwnerTransferArgs firstOwner firstConfig
+      secondProposal = ProposeOwnerTransferArgs secondOwner secondConfig
+  firstSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt firstProposal
+  firstStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner firstProposal expiresAt 0 [(0, firstSignature)]
+  secondSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 1 expiresAt secondProposal
+  tree <- submitIntentTree
+    fixture.ownershipAdmin fixture.ownershipRelayer firstStateCid
+    fixture.ownershipOwner secondProposal expiresAt 1 [(0, secondSignature)]
+  assertOwnerTransferProposedEvent tree fixture.ownershipOwner secondOwner
+  assertSignerKeySetEvent tree secondOwner secondConfig.keys secondConfig.threshold
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.ownershipAdmin (usdcInstrumentId fixture.ownershipAdmin)
+  nextState.pendingOwnerTransfer === Some secondOwner
+  Map.lookup firstOwner nextState.authorizedSignerKeys === None
+  Map.lookup secondOwner nextState.authorizedSignerKeys === Some secondConfig
+  assertStateNonce nextState firstOwner 0
+  assertStateNonce nextState secondOwner 0
+
+-- | `proposeOwnerTransfer` does not check `paused`.
+-- Uses `createIntentState` so both `owner` (proposer) and `pauser` have registered keys.
+test_intent_propose_owner_transfer_succeeds_while_paused : Script ()
+test_intent_propose_owner_transfer_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  newOwnerKey <- secp256k1generatekeypair
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "propose-owner-paused" ownerKey.publicKey pauserKey.publicKey
+  newOwner <- allocateParty "propose-owner-paused-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newSignerConfig = SignerKeyConfig with keys = [newOwnerKey.publicKey]; threshold = 1
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0
+    [(0, pauseSig)]
+  let args = ProposeOwnerTransferArgs newOwner newSignerConfig
+  sig <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent admin relayer pausedStateCid owner args expiresAt 0
+    [(0, sig)]
+  Some nextState <- queryContractId admin nextStateCid
+  nextState.paused === True
+  nextState.pendingOwnerTransfer === Some newOwner
+
+-- | Submitting `ProposeOwnerTransfer` twice with the same new owner leaves
+-- `pendingOwnerTransfer` set to that party and keeps their signer key
+-- registered (the second call's key GC preserves the key because the party
+-- still holds the pending-owner role).
+test_intent_propose_owner_transfer_is_idempotent : Script ()
+test_intent_propose_owner_transfer_is_idempotent = script do
+  ownerKey <- secp256k1generatekeypair
+  newOwnerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture
+    "propose-owner-idempotent" ownerKey.publicKey True
+  newOwner <- allocateParty "propose-owner-idempotent-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newSignerConfig = SignerKeyConfig with
+        keys = [newOwnerKey.publicKey]; threshold = 1
+      args = ProposeOwnerTransferArgs newOwner newSignerConfig
+  sig0 <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt args
+  stateCid1 <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner args expiresAt 0 [(0, sig0)]
+  sig1 <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 1 expiresAt args
+  stateCid2 <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer stateCid1
+    fixture.ownershipOwner args expiresAt 1 [(0, sig1)]
+  Some finalState <- queryContractId fixture.ownershipAdmin stateCid2
+  finalState.pendingOwnerTransfer === Some newOwner
+  Map.member newOwner finalState.authorizedSignerKeys === True
+
+-- | `GetPendingOwner` returns `None` on a fresh state and `Some newOwner`
+-- after a `ProposeOwnerTransfer` intent lands. The read-views test in
+-- Test/State.daml locks in the `None` case on the initial fixture; this test
+-- exercises the transition to `Some` through the intent-dispatch layer.
+test_intent_get_pending_owner : Script ()
+test_intent_get_pending_owner = script do
+  ownerKey <- secp256k1generatekeypair
+  newOwnerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture
+    "get-pending-owner" ownerKey.publicKey True
+  newOwner <- allocateParty "get-pending-owner-new"
+
+  -- Baseline: no proposal yet, so `pendingOwnerTransfer` is `None`.
+  emptyPendingResult <- submit fixture.ownershipAdmin $
+    exerciseCmd fixture.ownershipStateCid CircleStablecoinState_GetPendingOwner with
+      actor = fixture.ownershipAdmin
+  emptyPendingResult.pendingOwner === None
+
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newSignerConfig = SignerKeyConfig with keys = [newOwnerKey.publicKey]; threshold = 1
+      args = ProposeOwnerTransferArgs newOwner newSignerConfig
+  sig <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner args expiresAt 0 [(0, sig)]
+  pendingOwnerResult <- submit fixture.ownershipAdmin $
+    exerciseCmd nextStateCid CircleStablecoinState_GetPendingOwner with
+      actor = fixture.ownershipAdmin
+  pendingOwnerResult.pendingOwner === Some newOwner
+
+test_intent_propose_existing_controller_reuses_keys_and_cancel_retains_them : Script ()
+test_intent_propose_existing_controller_reuses_keys_and_cancel_retains_them = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  controllerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipControllerIntentFixture
+    "owner-controller-cancel"
+    ownerKey.publicKey
+    masterMinterKey.publicKey
+    controllerKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      controllerConfig = SignerKeyConfig with
+        keys = [controllerKey.publicKey]
+        threshold = 1
+      proposal = ProposeOwnerTransferArgs
+        fixture.overlapController controllerConfig
+  proposalSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapOwner ownerKey.privateKey
+    0 expiresAt proposal
+  proposalTree <- submitIntentTree
+    fixture.overlapAdmin fixture.overlapRelayer fixture.overlapStateCid
+    fixture.overlapOwner proposal expiresAt 0 [(0, proposalSignature)]
+  assertOwnerTransferProposedEvent
+    proposalTree fixture.overlapOwner fixture.overlapController
+  assertMsg "matching signer keys should not be registered again"
+    ("AdminEvent_SignerKeySet" `notElem` treeExercisedChoices proposalTree)
+  Some (proposedStateCid, proposedState) <- queryByKey @CircleStablecoinState
+    fixture.overlapAdmin (usdcInstrumentId fixture.overlapAdmin)
+  proposedState.pendingOwnerTransfer === Some fixture.overlapController
+  unauthorizedCancelSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapMasterMinter masterMinterKey.privateKey
+    0 expiresAt CancelOwnerTransferArgs
+  submitIntentMustFail
+    fixture.overlapAdmin fixture.overlapRelayer proposedStateCid
+    fixture.overlapMasterMinter CancelOwnerTransferArgs expiresAt 0
+    [(0, unauthorizedCancelSignature)]
+  Some unchangedState <- queryContractId fixture.overlapAdmin proposedStateCid
+  unchangedState.pendingOwnerTransfer === Some fixture.overlapController
+  assertStateNonce unchangedState fixture.overlapMasterMinter 0
+  cancelSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapController controllerKey.privateKey
+    0 expiresAt CancelOwnerTransferArgs
+  cancelTree <- submitIntentTree
+    fixture.overlapAdmin fixture.overlapRelayer proposedStateCid
+    fixture.overlapController CancelOwnerTransferArgs expiresAt 0
+    [(0, cancelSignature)]
+  assertOwnerTransferCancelledEvent
+    cancelTree fixture.overlapController fixture.overlapController
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.overlapAdmin (usdcInstrumentId fixture.overlapAdmin)
+  nextState.pendingOwnerTransfer === None
+  Map.lookup fixture.overlapController nextState.minterControllers ===
+    Some fixture.overlapMinter
+  Map.lookup fixture.overlapController nextState.authorizedSignerKeys ===
+    Some controllerConfig
+  assertStateNonce nextState fixture.overlapController 1
+
+test_intent_repropose_owner_transfer_preserves_pending_owner_nonce : Script ()
+test_intent_repropose_owner_transfer_preserves_pending_owner_nonce = script do
+  ownerKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-repropose" ownerKey.publicKey True
+  proposedOwner <- allocateParty "owner-repropose-new-owner"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [proposedKey.publicKey]; threshold = 1
+      proposal = ProposeOwnerTransferArgs proposedOwner config
+  firstProposalSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey
+    0 expiresAt proposal
+  firstStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner proposal expiresAt 0 [(0, firstProposalSignature)]
+  cancelSignature <- signIntent
+    fixture.ownershipAdmin proposedOwner proposedKey.privateKey
+    0 expiresAt CancelOwnerTransferArgs
+  cancelledStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer firstStateCid proposedOwner
+    CancelOwnerTransferArgs expiresAt 0 [(0, cancelSignature)]
+  Some cancelledState <- queryContractId fixture.ownershipAdmin cancelledStateCid
+  Map.lookup proposedOwner cancelledState.authorizedSignerKeys === None
+  assertStateNonce cancelledState proposedOwner 1
+  secondProposalSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey
+    1 expiresAt proposal
+  secondProposalTree <- submitIntentTree
+    fixture.ownershipAdmin fixture.ownershipRelayer cancelledStateCid
+    fixture.ownershipOwner proposal expiresAt 1 [(0, secondProposalSignature)]
+  assertOwnerTransferProposedEvent
+    secondProposalTree fixture.ownershipOwner proposedOwner
+  assertSignerKeySetEvent
+    secondProposalTree proposedOwner config.keys config.threshold
+  Some (secondStateCid, secondState) <- queryByKey @CircleStablecoinState
+    fixture.ownershipAdmin (usdcInstrumentId fixture.ownershipAdmin)
+  assertStateNonce secondState proposedOwner 1
+  acceptanceSignature <- signIntent
+    fixture.ownershipAdmin proposedOwner proposedKey.privateKey
+    1 expiresAt AcceptOwnershipArgs
+  finalStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer secondStateCid proposedOwner
+    AcceptOwnershipArgs expiresAt 1 [(0, acceptanceSignature)]
+  Some finalState <- queryContractId fixture.ownershipAdmin finalStateCid
+  finalState.owner === proposedOwner
+  assertStateNonce finalState proposedOwner 2
+
+test_intent_owner_transfer_rejects_missing_proposal : Script ()
+test_intent_owner_transfer_rejects_missing_proposal = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture
+    "owner-missing-proposal" ownerKey.publicKey True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  acceptanceSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey
+    0 expiresAt AcceptOwnershipArgs
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner AcceptOwnershipArgs expiresAt 0
+    [(0, acceptanceSignature)]
+  cancelSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey
+    0 expiresAt CancelOwnerTransferArgs
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner CancelOwnerTransferArgs expiresAt 0
+    [(0, cancelSignature)]
+  Some state <- queryContractId fixture.ownershipAdmin fixture.ownershipStateCid
+  state.pendingOwnerTransfer === None
+  assertStateNonce state fixture.ownershipOwner 0
+
+test_intent_owner_transfer_rejects_unauthorized_actors : Script ()
+test_intent_owner_transfer_rejects_unauthorized_actors = script do
+  ownerKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  otherKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture
+    "owner-unauthorized" ownerKey.publicKey True
+  proposedOwner <- allocateParty "owner-unauthorized-pending"
+  otherOwner <- allocateParty "owner-unauthorized-other"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      proposedConfig = SignerKeyConfig with
+        keys = [proposedKey.publicKey]
+        threshold = 1
+      proposal = ProposeOwnerTransferArgs proposedOwner proposedConfig
+  proposalSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey
+    0 expiresAt proposal
+  proposedStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner proposal expiresAt 0 [(0, proposalSignature)]
+  let unauthorizedProposal = ProposeOwnerTransferArgs otherOwner
+        (SignerKeyConfig with keys = [otherKey.publicKey]; threshold = 1)
+  unauthorizedProposalSignature <- signIntent
+    fixture.ownershipAdmin proposedOwner proposedKey.privateKey
+    0 expiresAt unauthorizedProposal
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer proposedStateCid proposedOwner
+    unauthorizedProposal expiresAt 0 [(0, unauthorizedProposalSignature)]
+  unauthorizedAcceptanceSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey
+    1 expiresAt AcceptOwnershipArgs
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer proposedStateCid
+    fixture.ownershipOwner AcceptOwnershipArgs expiresAt 1
+    [(0, unauthorizedAcceptanceSignature)]
+  Some state <- queryContractId fixture.ownershipAdmin proposedStateCid
+  state.pendingOwnerTransfer === Some proposedOwner
+  assertStateNonce state fixture.ownershipOwner 1
+  assertStateNonce state proposedOwner 0
+
+test_intent_accept_and_cancel_missing_emitter_roll_back_state : Script ()
+test_intent_accept_and_cancel_missing_emitter_roll_back_state = script do
+  ownerKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture
+    "owner-accept-cancel-rollback" ownerKey.publicKey True
+  proposedOwner <- allocateParty "owner-accept-cancel-rollback-pending"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [proposedKey.publicKey]; threshold = 1
+      proposal = ProposeOwnerTransferArgs proposedOwner config
+  proposalSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey
+    0 expiresAt proposal
+  proposedStateCid <- submitIntent
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner proposal expiresAt 0 [(0, proposalSignature)]
+  Some (emitterCid, _) <- queryByKey @CircleStablecoinAdminEventEmitter
+    fixture.ownershipAdmin (usdcInstrumentId fixture.ownershipAdmin)
+  _ <- submit fixture.ownershipAdmin $ archiveCmd emitterCid
+  acceptanceSignature <- signIntent
+    fixture.ownershipAdmin proposedOwner proposedKey.privateKey
+    0 expiresAt AcceptOwnershipArgs
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer proposedStateCid proposedOwner
+    AcceptOwnershipArgs expiresAt 0 [(0, acceptanceSignature)]
+  cancelSignature <- signIntent
+    fixture.ownershipAdmin proposedOwner proposedKey.privateKey
+    0 expiresAt CancelOwnerTransferArgs
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer proposedStateCid proposedOwner
+    CancelOwnerTransferArgs expiresAt 0 [(0, cancelSignature)]
+  Some state <- queryContractId fixture.ownershipAdmin proposedStateCid
+  state.owner === fixture.ownershipOwner
+  state.pendingOwnerTransfer === Some proposedOwner
+  Map.lookup proposedOwner state.authorizedSignerKeys === Some config
+  assertStateNonce state fixture.ownershipOwner 1
+  assertStateNonce state proposedOwner 0
+
+test_intent_propose_owner_transfer_rejects_invalid_signer_keys : Script ()
+test_intent_propose_owner_transfer_rejects_invalid_signer_keys = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-invalid-keys" ownerKey.publicKey True
+  proposedOwner <- allocateParty "owner-invalid-keys-new-owner"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      badConfig = SignerKeyConfig with keys = []; threshold = 1
+      badProposal = ProposeOwnerTransferArgs proposedOwner badConfig
+  badSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt badProposal
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner badProposal expiresAt 0 [(0, badSignature)]
+  Some state <- queryContractId fixture.ownershipAdmin fixture.ownershipStateCid
+  state.pendingOwnerTransfer === None
+  Map.lookup proposedOwner state.authorizedSignerKeys === None
+  assertStateNonce state fixture.ownershipOwner 0
+
+test_intent_owner_transfer_missing_emitter_rolls_back_state : Script ()
+test_intent_owner_transfer_missing_emitter_rolls_back_state = script do
+  ownerKey <- secp256k1generatekeypair
+  proposedKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-rollback" ownerKey.publicKey False
+  proposedOwner <- allocateParty "owner-rollback-new-owner"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [proposedKey.publicKey]; threshold = 1
+      proposal = ProposeOwnerTransferArgs proposedOwner config
+  proposalSignature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt proposal
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner proposal expiresAt 0 [(0, proposalSignature)]
+  Some state <- queryContractId fixture.ownershipAdmin fixture.ownershipStateCid
+  state.pendingOwnerTransfer === None
+  Map.lookup proposedOwner state.authorizedSignerKeys === None
+  assertStateNonce state fixture.ownershipOwner 0
+
+test_intent_propose_owner_transfer_rejects_existing_key_rotation : Script ()
+test_intent_propose_owner_transfer_rejects_existing_key_rotation = script do
+  ownerKey <- secp256k1generatekeypair
+  replacementKey <- secp256k1generatekeypair
+  fixture <- createOwnershipIntentFixture "owner-existing-keys" ownerKey.publicKey True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      replacementConfig = SignerKeyConfig with
+        keys = [replacementKey.publicKey]
+        threshold = 1
+      proposal = ProposeOwnerTransferArgs fixture.ownershipOwner replacementConfig
+  signature <- signIntent
+    fixture.ownershipAdmin fixture.ownershipOwner ownerKey.privateKey 0 expiresAt proposal
+  submitIntentMustFail
+    fixture.ownershipAdmin fixture.ownershipRelayer fixture.ownershipStateCid
+    fixture.ownershipOwner proposal expiresAt 0 [(0, signature)]
+  Some state <- queryContractId fixture.ownershipAdmin fixture.ownershipStateCid
+  state.pendingOwnerTransfer === None
+  Map.lookup fixture.ownershipOwner state.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys = [ownerKey.publicKey]; threshold = 1)
+  assertStateNonce state fixture.ownershipOwner 0

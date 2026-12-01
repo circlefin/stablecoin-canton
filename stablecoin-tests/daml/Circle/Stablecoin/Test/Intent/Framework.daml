@@ -1,0 +1,812 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Signed-intent encoding, decoding, and dispatch-level rejection tests.
+module Circle.Stablecoin.Test.Intent.Framework where
+
+import DA.Assert ((===))
+import DA.Crypto.Text (byteCount, toHex)
+import DA.Date (Month(..), date)
+import DA.Foldable (mapA_)
+import DA.List qualified
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.Optional (fromSome)
+import DA.Text qualified as Text
+import DA.Time (addRelTime, seconds, time)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.AdminEventEmitter
+import Circle.Stablecoin.Common.IntentEncoding
+import Circle.Stablecoin.Common.SignatureVerifier (verifySignatures)
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (
+    emptyExtraArgs,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Circle.Stablecoin.Test.Intent.Common
+import Circle.Stablecoin.Common.Types
+
+test_intent_rejects_bad_signature : Script ()
+test_intent_rejects_bad_signature = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-bad-signature" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      payload =
+        intentSigningDigest (mkSignedIntent admin pauser 0 expiresAt UnpauseArgs)
+  signature <- secp256k1signWithEcdsaOnly pauserKey.privateKey payload
+  submitIntentMustFail
+    admin relayer stateCid pauser PauseArgs expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+test_intent_rejects_duplicate_nonce : Script ()
+test_intent_rejects_duplicate_nonce = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-duplicate-nonce" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = PauseArgs
+      payload = intentSigningDigest (mkSignedIntent admin pauser 0 expiresAt args)
+  signature <- secp256k1signWithEcdsaOnly pauserKey.privateKey payload
+  nextStateCid <- submitIntent
+    admin relayer stateCid pauser args expiresAt 0 [(0, signature)]
+  submitIntentMustFail
+    admin relayer nextStateCid pauser args expiresAt 0 [(0, signature)]
+  assertNonce admin nextStateCid pauser 1
+
+test_intent_rejects_wrong_role : Script ()
+test_intent_rejects_wrong_role = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, owner, _, stateCid) <-
+    createIntentState "intent-wrong-role" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = PauseArgs
+      payload = intentSigningDigest (mkSignedIntent admin owner 0 expiresAt args)
+  signature <- secp256k1signWithEcdsaOnly ownerKey.privateKey payload
+  submitIntentMustFail
+    admin relayer stateCid owner args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid owner 0
+
+test_intent_rejects_expired_intent : Script ()
+test_intent_rejects_expired_intent = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-expired" ownerKey.publicKey pauserKey.publicKey
+  -- The script ledger starts at the Unix epoch. Expiry travels as unsigned
+  -- microseconds since the epoch, so advance the clock before dating an intent
+  -- into the past.
+  setTime (time (date 2026 Jan 1) 0 0 0)
+  now <- getTime
+  let expiresAt = addRelTime now (seconds (-1))
+      args = PauseArgs
+      payload = intentSigningDigest (mkSignedIntent admin pauser 0 expiresAt args)
+  signature <- secp256k1signWithEcdsaOnly pauserKey.privateKey payload
+  submitIntentMustFail
+    admin relayer stateCid pauser args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+test_intent_rejects_expiry_at_ledger_time : Script ()
+test_intent_rejects_expiry_at_ledger_time = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-expiry-boundary"
+      ownerKey.publicKey pauserKey.publicKey
+  expiresAt <- getTime
+  let args = PauseArgs
+      payload = intentSigningDigest (mkSignedIntent admin pauser 0 expiresAt args)
+  signature <- secp256k1signWithEcdsaOnly pauserKey.privateKey payload
+  submitIntentMustFail
+    admin relayer stateCid pauser args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+test_intent_rejects_future_nonce : Script ()
+test_intent_rejects_future_nonce = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-future-nonce"
+      ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = PauseArgs
+      payload = intentSigningDigest (mkSignedIntent admin pauser 1 expiresAt args)
+  signature <- secp256k1signWithEcdsaOnly pauserKey.privateKey payload
+  submitIntentMustFail
+    admin relayer stateCid pauser args expiresAt 1 [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+test_intent_rejects_missing_nonce : Script ()
+test_intent_rejects_missing_nonce = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentStateWithAuth "intent-missing-nonce"
+      ownerKey.publicKey pauserKey.publicKey True False
+  now <- getTime
+  submitIntentMustFail
+    admin relayer stateCid pauser PauseArgs (addRelTime now (seconds 60)) 0 []
+
+test_intent_rejects_missing_signer_keys : Script ()
+test_intent_rejects_missing_signer_keys = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentStateWithAuth "intent-missing-signer-keys"
+      ownerKey.publicKey pauserKey.publicKey False True
+  now <- getTime
+  submitIntentMustFail
+    admin relayer stateCid pauser PauseArgs (addRelTime now (seconds 60)) 0 []
+
+test_intent_role_authorization_matrix : Script ()
+test_intent_role_authorization_matrix = script do
+  admin <- allocateParty "intent-roles-admin"
+  owner <- allocateParty "intent-roles-owner"
+  masterMinter <- allocateParty "intent-roles-master-minter"
+  minterController <- allocateParty "intent-roles-controller"
+  minter <- allocateParty "intent-roles-minter"
+  blocklister <- allocateParty "intent-roles-blocklister"
+  unblocklister <- allocateParty "intent-roles-unblocklister"
+  pauser <- allocateParty "intent-roles-pauser"
+  metadataUpdater <- allocateParty "intent-roles-metadata-updater"
+  pendingOwner <- allocateParty "intent-roles-pending-owner"
+  unauthorized <- allocateParty "intent-roles-unauthorized"
+  let signerConfig = SignerKeyConfig with
+        keys = ["02abcdef"]
+        threshold = 1
+      state = CircleStablecoinState with
+        instrumentId = usdcInstrumentId admin
+        owner
+        masterMinter
+        blocklister
+        unblocklister
+        pauser
+        metadataUpdater
+        enabledMinters = Set.empty
+        minterControllers = Map.singleton minterController minter
+        paused = False
+        metadata = usdcMetadata
+        authorizedSignerKeys = Map.empty
+        authorizedSignerNonces = Map.empty
+        allowedRelayers = Set.empty
+        pendingOwnerTransfer = Some pendingOwner
+      cases =
+        [ (minterController, IncrementMinterAllowanceArgs 1.0)
+        , (minterController, ConfigureMinterArgs 1.0)
+        , (minterController, RemoveMinterArgs)
+        , (masterMinter, ConfigureControllerArgs minterController minter)
+        , (masterMinter, RemoveControllerArgs minterController)
+        , (pauser, PauseArgs)
+        , (pauser, UnpauseArgs)
+        , (blocklister, BlocklistArgs unauthorized)
+        , (unblocklister, UnblocklistArgs unauthorized)
+        , (owner, UpdateMasterMinterArgs unauthorized signerConfig)
+        , (owner, UpdateBlocklisterArgs unauthorized signerConfig)
+        , (owner, UpdateUnblocklisterArgs unauthorized signerConfig)
+        , (owner, UpdatePauserArgs unauthorized signerConfig)
+        , (owner, ProposeOwnerTransferArgs unauthorized signerConfig)
+        , (pendingOwner, AcceptOwnershipArgs)
+        , (owner, CancelOwnerTransferArgs)
+        , (owner, SetAuthorizedSignerKeyArgs unauthorized ["02abcdef"] 1)
+        , (owner, UpdateMetadataUpdaterArgs unauthorized signerConfig)
+        , (metadataUpdater, UpdateMetadataArgs "USD Coin" "USDC" "USD")
+        , (owner, UpdateMonitorsArgs AdminScope [unauthorized])
+        , (owner, UpdateMonitorsArgs MovementScope [unauthorized])
+        , (owner, UpdateAllowedRelayersArgs [unauthorized])
+        ]
+  mapA_ (assertIntentRole state unauthorized) cases
+  isAuthorizedIntentActor state pendingOwner CancelOwnerTransferArgs === True
+  isAuthorizedIntentActor state owner AcceptOwnershipArgs === False
+  let stateWithKeys = state with
+        authorizedSignerKeys = Map.fromList
+          [ (owner, signerConfig)
+          , (minterController, signerConfig)
+          , (pendingOwner, signerConfig)
+          , (unauthorized, signerConfig)
+          ]
+      retainedOwner = garbageCollectSignerKey owner stateWithKeys
+      retainedController = garbageCollectSignerKey minterController stateWithKeys
+      retainedPendingOwner = garbageCollectSignerKey pendingOwner stateWithKeys
+      collectedUnauthorized = garbageCollectSignerKey unauthorized stateWithKeys
+  Map.lookup owner retainedOwner.authorizedSignerKeys === Some signerConfig
+  Map.lookup minterController retainedController.authorizedSignerKeys === Some signerConfig
+  Map.lookup pendingOwner retainedPendingOwner.authorizedSignerKeys === Some signerConfig
+  Map.lookup unauthorized collectedUnauthorized.authorizedSignerKeys === None
+
+test_intent_signature_binds_envelope : Script ()
+test_intent_signature_binds_envelope = script do
+  key <- secp256k1generatekeypair
+  admin <- allocateParty "intent-binds-admin"
+  actor <- allocateParty "intent-binds-actor"
+  other <- allocateParty "intent-binds-other"
+  now <- getTime
+  let base = SignedIntent with
+        instrumentAdmin = admin
+        instrumentId = "USDC"
+        actor
+        nonce = 0
+        expiresAt = addRelTime now (seconds 60)
+        args = PauseArgs
+      config = SignerKeyConfig with keys = [key.publicKey]; threshold = 1
+  signature <- secp256k1signWithEcdsaOnly key.privateKey (intentSigningDigest base)
+  let signatures = [(0, signature)]
+  verifySignatures config (intentSigningDigest base) signatures === True
+  -- Every bound field changes the digest, so the signature no longer verifies.
+  let mutated =
+        [ ("args", base with args = UnpauseArgs)
+        , ("nonce", base with nonce = 1)
+        , ("expiresAt", base with expiresAt = addRelTime base.expiresAt (seconds 1))
+        , ("actor", base with actor = other)
+        , ("instrumentAdmin", base with instrumentAdmin = other)
+        , ("instrumentId", base with instrumentId = "EURC")
+        ]
+  mapA_
+    (\(field, intent) ->
+      assertMsg
+        (field <> " is not bound into the signature")
+        (not (verifySignatures config (intentSigningDigest intent) signatures)))
+    mutated
+
+-- | The magic is derived from `intentDomain` in the encoding module, so this
+-- pins the bytes that derivation yields. Off-ledger encoders and every
+-- already-signed payload depend on this value, so changing it has to be a
+-- deliberate decision rather than a side effect of editing the domain string.
+test_intent_magic_value : Script ()
+test_intent_magic_value = script do
+  intentMagic === "915d7818"
+
+-- | Round-tripping each constructor is evidence that the encoding is injective:
+-- if two distinct intents encoded to the same bytes, decode could not return
+-- both, so a failure here would mean a collision, and a collision would let one
+-- signature authorize a second intent. These are representative values, so this
+-- is evidence rather than a proof over every possible field value.
+test_intent_encoding_round_trips_every_variant : Script ()
+test_intent_encoding_round_trips_every_variant = script do
+  length sampleIntentArgs === 21
+  map intentArgsTag sampleIntentArgs === [0 .. 20]
+  mapA_ assertRoundTrip sampleIntentArgs
+
+-- | Every monitor scope round-trips through its 1-byte tag-19 code.
+test_intent_encoding_round_trips_every_monitor_scope : Script ()
+test_intent_encoding_round_trips_every_monitor_scope = script do
+  length sampleScopeMonitorArgs === 7
+  mapA_ assertRoundTrip sampleScopeMonitorArgs
+
+-- | Decimal is Numeric 10, so 10dp is the ceiling of the type rather than of
+-- this encoding. These cases pin that the full range survives a round trip:
+-- smallest nonzero at 10dp, 10dp with a large magnitude, the maximum Numeric 10
+-- value, and a negative. The wire format is faithful about sign; rejecting
+-- negative amounts is dispatch's job.
+test_intent_encoding_covers_decimal_range : Script ()
+test_intent_encoding_covers_decimal_range = script do
+  mapA_ assertAmountRoundTrip
+    [ 0.0
+    , 0.0000000001
+    , 21000000.0000000001
+    , 50000000000.0
+    , 9999999999999999999999999999.9999999999
+    , -1.5
+    ]
+
+assertAmountRoundTrip : Decimal -> Script ()
+assertAmountRoundTrip value =
+  assertRoundTrip (ConfigureMinterArgs value)
+
+-- | The relayer is neither signatory nor observer on the state contract, so it
+-- cannot see the contracts this choice touches. Every other test papers over
+-- that with `readAs admin`, a convenience a submitting relayer does not have in
+-- production.
+--
+-- Explicit disclosure is the production path, and it is not only the state
+-- contract: dispatch resolves the admin event emitter by key, so that has to
+-- travel with the submission too. Both halves are pinned here so the requirement
+-- cannot quietly disappear and so the set of contracts a submission must carry
+-- is written down somewhere executable.
+test_intent_relayer_needs_contracts_disclosed : Script ()
+test_intent_relayer_needs_contracts_disclosed = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-disclosure" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      payload = encodeIntentPayload (mkSignedIntent admin pauser 0 expiresAt PauseArgs)
+  signature <- secp256k1signWithEcdsaOnly pauserKey.privateKey
+    (payloadSigningDigest payload)
+  let submission =
+        exerciseCmd stateCid CircleStablecoinState_ExerciseChoiceFromIntent with
+          relayer
+          payload
+          signatures = [(0, signature)]
+          extraArgs = emptyExtraArgs
+
+  -- The relayer on its own cannot see the contract it is exercising against.
+  submitMustFail relayer submission
+
+  emitter <- queryByKey @CircleStablecoinAdminEventEmitter
+    admin (usdcInstrumentId admin)
+  stateDisclosure <- queryDisclosure admin stateCid
+  case (emitter, stateDisclosure) of
+    (Some (emitterCid, _), Some stateContract) -> do
+      emitterDisclosure <- queryDisclosure admin emitterCid
+      case emitterDisclosure of
+        Some emitterContract -> do
+          intentResult <- submit
+            (actAs relayer <> discloseMany [stateContract, emitterContract])
+            submission
+          Some nextState <- queryContractId admin intentResult.stateCid
+          nextState.paused === True
+        None -> assertFail "expected a disclosure for the admin event emitter"
+    _ -> assertFail "fixture is missing the emitter or the state disclosure"
+
+-- | The choice now takes the payload, so the instrument arrives inside the
+-- signed bytes instead of being read off the contract. Without the binding
+-- check a payload signed for one instrument could be replayed against another
+-- instrument's state contract, so this pins that it is rejected even though the
+-- signature over those bytes is perfectly valid.
+test_intent_rejects_payload_for_another_instrument : Script ()
+test_intent_rejects_payload_for_another_instrument = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-other-instrument" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      foreign = SignedIntent with
+        instrumentAdmin = admin
+        instrumentId = "EURC"
+        actor = pauser
+        nonce = 0
+        expiresAt
+        args = PauseArgs
+      payload = encodeIntentPayload foreign
+  signature <- secp256k1signWithEcdsaOnly pauserKey.privateKey
+    (payloadSigningDigest payload)
+  submitPayloadMustFail admin relayer stateCid payload [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+-- | A payload the decoder rejects must not reach any state change, and it is
+-- reached before any signature is verified.
+test_intent_rejects_undecodable_payload : Script ()
+test_intent_rejects_undecodable_payload = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-undecodable" ownerKey.publicKey pauserKey.publicKey
+  mapA_
+    (\payload -> submitPayloadMustFail admin relayer stateCid payload [])
+    ["", "deadbeef", intentMagic, encodeIntentPayload goldenIntent <> "00"]
+  assertNonce admin stateCid pauser 0
+
+-- | The choice decodes the envelope, verifies the signatures, and only then
+-- decodes the arguments, so arguments the decoder would reject never run on
+-- unauthenticated input.
+--
+-- Pinned by which message comes back for one payload: a valid envelope whose
+-- arguments declare a list over the element cap. Unauthenticated it stops at
+-- the signature; with the actor's own signature the same payload gets as far
+-- as the arguments, which is what makes the first two cases non-vacuous. A
+-- single `decodeIntentPayload` ahead of the signature check fails this.
+test_intent_verifies_signatures_before_decoding_args : Script ()
+test_intent_verifies_signatures_before_decoding_args = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <- createIntentState
+    "intent-auth-before-args" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      overCapArgs = SetAuthorizedSignerKeyArgs with
+        party = pauser
+        keys = DA.List.replicate (maxListElements + 1) sampleKey
+        threshold = 1
+      payload =
+        encodeIntentPayload (mkSignedIntent admin pauser 0 expiresAt overCapArgs)
+
+  submitPayloadMustFailWithMessage
+    "intent signature verification failed" admin relayer stateCid payload []
+  wrongSignature <- secp256k1signWithEcdsaOnly
+    ownerKey.privateKey (payloadSigningDigest payload)
+  submitPayloadMustFailWithMessage
+    "intent signature verification failed" admin relayer stateCid payload
+    [(0, wrongSignature)]
+
+  signature <- secp256k1signWithEcdsaOnly
+    pauserKey.privateKey (payloadSigningDigest payload)
+  submitPayloadMustFailWithMessage
+    "intent payload rejected" admin relayer stateCid payload [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+-- | Signing one payload and submitting a different one fails, which is the
+-- property that makes hashing the received bytes safe.
+test_intent_rejects_substituted_payload : Script ()
+test_intent_rejects_substituted_payload = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-substituted" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      signed = mkSignedIntent admin pauser 0 expiresAt PauseArgs
+      substituted = mkSignedIntent admin pauser 0 expiresAt UnpauseArgs
+  signature <- secp256k1signWithEcdsaOnly pauserKey.privateKey
+    (payloadSigningDigest (encodeIntentPayload signed))
+  submitPayloadMustFail admin relayer stateCid
+    (encodeIntentPayload substituted) [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+-- | Vectors produced by an independent implementation of the spec
+-- (scripts/gen-intent-vectors.py), written from docs/intent-payload.md rather
+-- than from the encoder. That is what makes them worth something: a wrong but
+-- self-consistent encoding would pass a snapshot taken from our own output, but
+-- it cannot pass a value derived separately from the written format.
+--
+-- Regenerate with: python3 scripts/gen-intent-vectors.py
+test_intent_encoding_independent_vectors : Script ()
+test_intent_encoding_independent_vectors = script do
+  mapA_ assertIndependentVector independentVectors
+
+independentVectors : [(Text, IntentArgs, BytesHex)]
+independentVectors =
+  [ ( "pause"
+    , PauseArgs
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161000000000000000700064748462040000005"
+    )
+  , ( "configureMinter zero"
+    , ConfigureMinterArgs 0.0
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000000100000003302e30"
+    )
+  , ( "configureMinter one"
+    , ConfigureMinterArgs 1.0
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000000100000003312e30"
+    )
+  , ( "increment 10dp"
+    , IncrementMinterAllowanceArgs 0.0000000001
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000000000000007000647484620400000000000000c302e30303030303030303031"
+    )
+  , ( "configureMinter max numeric"
+    , ConfigureMinterArgs 9999999999999999999999999999.9999999999
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000000100000027393939393939393939393939393939393939393939393939393939392e39393939393939393939"
+    )
+  , ( "setAuthorizedSignerKey"
+    , SetAuthorizedSignerKeyArgs (vectorParty "signer") sampleSignerKeys.keys 2
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000000000000007000647484620400000100000004c7369676e65723a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161000000020000000830326162636465660000000830336665646362610000000000000002"
+    )
+  , ( "monitors admin empty"
+    , UpdateMonitorsArgs AdminScope []
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000000000000007000647484620400000130000000000"
+    )
+  , ( "monitors admin two"
+    , UpdateMonitorsArgs AdminScope [vectorParty "mon-a", vectorParty "mon-b"]
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000001300000000020000004b6d6f6e2d613a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000004b6d6f6e2d623a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    )
+  , ( "monitors movement two"
+    , UpdateMonitorsArgs MovementScope [vectorParty "move-a", vectorParty "move-b"]
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000001301000000020000004c6d6f76652d613a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000004c6d6f76652d623a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    )
+  , ( "monitors supply empty"
+    , UpdateMonitorsArgs SupplyScope []
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000000000000007000647484620400000130200000000"
+    )
+  , ( "monitors blocklist one"
+    , UpdateMonitorsArgs BlocklistScope [vectorParty "block"]
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000001303000000010000004b626c6f636b3a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    )
+  , ( "monitors pause one"
+    , UpdateMonitorsArgs PauseScope [vectorParty "pause"]
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000001304000000010000004b70617573653a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    )
+  , ( "monitors keyRotation one"
+    , UpdateMonitorsArgs KeyRotationScope [vectorParty "key"]
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000000000000007000647484620400000130500000001000000496b65793a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    )
+  , ( "monitors mintConfig two"
+    , UpdateMonitorsArgs MintConfigScope [vectorParty "mint-a", vectorParty "mint-b"]
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000001306000000020000004c6d696e742d613a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000004c6d696e742d623a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    )
+  , ( "updateMetadata empty and multibyte"
+    , UpdateMetadataArgs "" "€ü漢" "USD"
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000000000000007000647484620400000120000000000000008e282acc3bce6bca200000003555344"
+    )
+  , ( "configureController two parties"
+    , ConfigureControllerArgs (vectorParty "ctrl") (vectorParty "minter")
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000000000000007000647484620400000030000004a6374726c3a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000004c6d696e7465723a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    )
+  , ( "updateMasterMinter with config"
+    , UpdateMasterMinterArgs (vectorParty "mm") sampleSignerKeys
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161000000000000000700064748462040000009000000486d6d3a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161000000020000000830326162636465660000000830336665646362610000000000000002"
+    )
+  , ( "allowedRelayers empty"
+    , UpdateAllowedRelayersArgs []
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000000000000070006474846204000001400000000"
+    )
+  , ( "allowedRelayers two"
+    , UpdateAllowedRelayersArgs [vectorParty "relay-a", vectorParty "relay-b"]
+    , "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161000000000000000700064748462040000014000000020000004d72656c61792d613a3a31323230616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161610000004d72656c61792d623a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161"
+    )
+  ]
+
+-- | Both directions against the same literal: the encoder has to produce it and
+-- the decoder has to recover the intent from it.
+assertIndependentVector : (Text, IntentArgs, BytesHex) -> Script ()
+assertIndependentVector (label, args, expected) = do
+  let intent = goldenIntent with args
+  assertMsg (label <> ": encoding differs from the independent vector")
+    (encodeIntentPayload intent == expected)
+  decodeIntentPayload expected === Right intent
+
+vectorParty : Text -> Party
+vectorParty = goldenParty
+
+test_intent_encoding_golden_vector : Script ()
+test_intent_encoding_golden_vector = script do
+  let intent = goldenIntent
+  encodeIntentPayload intent === goldenPayload
+  intentSigningDigest intent === goldenDigest
+  decodeIntentPayload goldenPayload === Right intent
+
+-- | Expiry is 8 unsigned bytes, but Daml's `Time` stops at
+-- 9999-12-31T23:59:59.999999Z and the microsecond conversion raises an
+-- arithmetic error rather than failing softly. The decoder bound-checks before
+-- building the `Time`; these cases pin that boundary, since a crafted payload
+-- reaches this code before any signature is verified.
+test_intent_decoding_bounds_expiry : Script ()
+test_intent_decoding_bounds_expiry = script do
+  case decodeIntentPayload (goldenWithExpiry (toHex maxExpiryMicros)) of
+    Right _ -> pure ()
+    Left err -> assertFail ("the maximum expiry should decode, got " <> err)
+  mapA_ assertDecodeFails
+    [ ("one microsecond past the maximum", goldenWithExpiry (toHex (maxExpiryMicros + 1)))
+    , ("Int64 maximum", goldenWithExpiry "7fffffffffffffff")
+    -- These two pin the primitive behaviour the decoder relies on to need no
+    -- lower bound on the expiry: `fromHex @(Optional Int)` yields `None` for
+    -- anything with the top bit set, so `takeUint` cannot produce a negative
+    -- and there is nothing for a guard to catch. If it ever sign-extends
+    -- instead, these fail rather than silently admitting a negative expiry.
+    , ("top bit set", goldenWithExpiry "8000000000000000")
+    , ("every bit set", goldenWithExpiry "ffffffffffffffff")
+    ]
+
+-- | Replaces the 8 expiry bytes, which sit in the 16 hex characters before the
+-- 2-byte argument tag. Built from the encoder so no payload is transcribed.
+goldenWithExpiry : BytesHex -> BytesHex
+goldenWithExpiry expiry =
+  Text.take (Text.length encoded - 20) encoded
+    <> expiry
+    <> Text.drop (Text.length encoded - 4) encoded
+  where
+    encoded = encodeIntentPayload goldenIntent
+
+test_intent_encoding_rejects_malformed_payloads : Script ()
+test_intent_encoding_rejects_malformed_payloads = script do
+  mapA_ assertDecodeFails
+    [ ("empty", "")
+    , ("magic only", intentMagic)
+    , ("wrong magic", "deadbeef" <> Text.drop 8 goldenPayload)
+    , ("unsupported version", intentMagic <> "00000002" <> Text.drop 16 goldenPayload)
+    , ("truncated mid-envelope", Text.take 40 goldenPayload)
+    , ("truncated final byte", Text.take (Text.length goldenPayload - 2) goldenPayload)
+    , ("trailing bytes", goldenPayload <> "00")
+    , ("not hex at all", "zzzz")
+    , ("odd-length hex", Text.take 15 goldenPayload)
+    , ("non-hex tail", Text.take 40 goldenPayload <> "zz")
+    , ("unknown argument tag", Text.take (Text.length goldenPayload - 4) goldenPayload <> "07d0")
+    , ("unknown monitor scope", scopePayloadWithCode "07")
+    , ("monitor scope code wider than one byte", scopePayloadWithCode "0105")
+    ]
+
+-- | The element cap admits a list of exactly `maxListElements` and rejects one
+-- element more.
+test_intent_encoding_bounds_list_elements : Script ()
+test_intent_encoding_bounds_list_elements = script do
+  let atCap = keyListIntent maxListElements
+  decodeIntentPayload (encodeIntentPayload atCap) === Right atCap
+  assertDecodeFails
+    ("one over the cap", encodeIntentPayload (keyListIntent (maxListElements + 1)))
+
+-- | `maxPayloadBytes` is sized to admit `maxListElements` elements of either
+-- kind at their largest: real public keys, and party IDs at the longest form
+-- Canton accepts. Raising `maxListElements` without raising `maxPayloadBytes`
+-- breaks this.
+test_intent_encoding_caps_admit_the_largest_payload : Script ()
+test_intent_encoding_caps_admit_the_largest_payload = script do
+  let keysIntent = goldenIntent with
+        args = SetAuthorizedSignerKeyArgs with
+          party = goldenParty "pauser"
+          keys = DA.List.replicate maxListElements sampleKey
+          threshold = 1
+      keysPayload = encodeIntentPayload keysIntent
+  assertMsg
+    ("a full key list must fit the payload cap, got "
+      <> show (byteCount keysPayload) <> " bytes")
+    (byteCount keysPayload <= maxPayloadBytes)
+  decodeIntentPayload keysPayload === Right keysIntent
+
+  -- Every party in this one is at the maximum length, the envelope's included,
+  -- so it is the largest payload a full monitor list can produce.
+  let monitorsIntent = goldenIntent with
+        instrumentAdmin = maxLengthParty "admin"
+        actor = maxLengthParty "pauser"
+        args = UpdateMonitorsArgs AdminScope
+          (map (\i -> maxLengthParty ("monitor" <> show i)) [1 .. maxListElements])
+      monitorsPayload = encodeIntentPayload monitorsIntent
+  assertMsg
+    ("a full monitor list must fit the payload cap, got "
+      <> show (byteCount monitorsPayload) <> " bytes")
+    (byteCount monitorsPayload <= maxPayloadBytes)
+  decodeIntentPayload monitorsPayload === Right monitorsIntent
+
+-- | The size cap is checked on the payload length, so the boundary is exact:
+-- a payload at the cap reaches the magic check, one byte over does not.
+test_intent_encoding_payload_cap_boundary : Script ()
+test_intent_encoding_payload_cap_boundary = script do
+  case decodeIntentHeader (zeros (2 * maxPayloadBytes)) of
+    Left err ->
+      assertMsg ("at the cap the size check must not fire, got " <> err)
+        (not (Text.isInfixOf "too large" err))
+    Right _ -> assertFail "zeros are not a valid envelope"
+  case decodeIntentHeader (zeros (2 * maxPayloadBytes + 2)) of
+    Left err ->
+      assertMsg ("one over the cap must fail on size, got " <> err)
+        (Text.isInfixOf "too large" err)
+    Right _ -> assertFail "an oversized payload must not decode"
+
+-- | The envelope decodes independently of the arguments, which is what lets
+-- the choice authenticate before reading them.
+test_intent_encoding_header_decodes_without_args : Script ()
+test_intent_encoding_header_decodes_without_args = script do
+  let noArgs = Text.take (Text.length goldenPayload - 4) goldenPayload
+  case decodeIntentHeader noArgs of
+    Right (header, _) -> header.actor === goldenIntent.actor
+    Left err -> assertFail ("the envelope should decode, got " <> err)
+  assertDecodeFails ("envelope without arguments", noArgs)
+
+zeros : Int -> BytesHex
+zeros count = Text.implode (DA.List.replicate count "0")
+
+-- | A well-formed secp256k1 public key, for sizing payloads.
+sampleKey : PublicKeyHex
+sampleKey =
+  "3056301006072a8648ce3d020106052b8104000a03420004"
+    <> "4ba5764d6bbaf8ee339f6d2c1abea49d363a146227c2f0a905547db31448cd80"
+    <> "f488b6ea55c79d2c904e1cb50ffe759bb7fe800eefcb28373ffdf870052624ac"
+
+-- | A signer-key intent carrying `count` empty keys.
+keyListIntent : Int -> SignedIntent
+keyListIntent count = goldenIntent with
+  args = SetAuthorizedSignerKeyArgs with
+    party = goldenParty "pauser"
+    keys = DA.List.replicate count ""
+    threshold = 1
+
+-- | A tag-19 payload with an empty list whose 1-byte scope code (the byte
+-- before the 4-byte list count) is replaced. Built from the encoder so no
+-- payload is transcribed.
+scopePayloadWithCode : BytesHex -> BytesHex
+scopePayloadWithCode code =
+  Text.take (Text.length encoded - 10) encoded <> code <> Text.drop (Text.length encoded - 8) encoded
+  where
+    encoded = encodeIntentPayload goldenIntent with
+      args = UpdateMonitorsArgs MintConfigScope []
+
+partyFingerprint : Text
+partyFingerprint = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+goldenParty : Text -> Party
+goldenParty tag =
+  fromSome (partyFromText (tag <> "::1220" <> partyFingerprint))
+
+-- | A party at the longest form Canton accepts: 255 characters, being a
+-- 185-character identifier, `::`, and a 68-character fingerprint. `tag` is
+-- padded out to that width, so distinct tags give distinct parties.
+maxLengthParty : Text -> Party
+maxLengthParty tag =
+  fromSome (partyFromText (identifier <> "::1220" <> partyFingerprint))
+  where
+    identifier =
+      tag <> Text.implode (DA.List.replicate (185 - Text.length tag) "a")
+
+goldenIntent : SignedIntent
+goldenIntent = SignedIntent with
+  instrumentAdmin = goldenParty "admin"
+  instrumentId = "USDC"
+  actor = goldenParty "pauser"
+  nonce = 7
+  expiresAt = time (date 2026 Jan 1) 0 0 0
+  args = PauseArgs
+
+-- | Snapshot of what this encoder produces, not an independently derived vector.
+--
+-- So it catches a change to the encoding, which is what it is for, but it cannot
+-- catch an encoding that is wrong and self-consistent: a field-order or
+-- length-prefix error would have been baked into the value when it was captured.
+-- Independent cross-language vectors are still outstanding.
+--
+-- To regenerate after a deliberate format change: set the value to a placeholder,
+-- run `make verify` (not bare `dpm test`, which reuses a stale core DAR and will
+-- silently report the old bytes), and take the actual value from the assertion
+-- failure.
+goldenPayload : BytesHex
+goldenPayload =
+  "915d7818000000010000004b61646d696e3a3a313232306161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616100000004555344430000004c7061757365723a3a3132323061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161000000000000000700064748462040000005"
+
+goldenDigest : BytesHex
+goldenDigest =
+  "54acb3d1dbc5885bfdfeae43c6661ef89619782fb7b265969687188400ef885c"
+
+sampleIntentArgs : [IntentArgs]
+sampleIntentArgs =
+  -- Amount cases deliberately span the precision and magnitude range: 10dp is
+  -- Decimal's maximum and the precision a 10dp asset needs, and the large
+  -- allowance would overflow any fixed 10dp integer scale.
+  [ IncrementMinterAllowanceArgs 0.0000000001
+  , ConfigureMinterArgs 50000000000.0
+  , RemoveMinterArgs
+  , ConfigureControllerArgs (goldenParty "ctrl") (goldenParty "minter")
+  , RemoveControllerArgs (goldenParty "ctrl")
+  , PauseArgs
+  , UnpauseArgs
+  , BlocklistArgs (goldenParty "target")
+  , UnblocklistArgs (goldenParty "target")
+  , UpdateMasterMinterArgs (goldenParty "mm") sampleSignerKeys
+  , UpdateBlocklisterArgs (goldenParty "bl") sampleSignerKeys
+  , UpdateUnblocklisterArgs (goldenParty "ubl") sampleSignerKeys
+  , UpdatePauserArgs (goldenParty "pauser") sampleSignerKeys
+  , ProposeOwnerTransferArgs (goldenParty "owner") sampleSignerKeys
+  , AcceptOwnershipArgs
+  , CancelOwnerTransferArgs
+  , SetAuthorizedSignerKeyArgs (goldenParty "signer") ["02abcdef", "03fedcba"] 2
+  , UpdateMetadataUpdaterArgs (goldenParty "mu") sampleSignerKeys
+  , UpdateMetadataArgs "USD \"Coin\"|\n" "US|DC" (Text.fromCodePoints [1])
+  , UpdateMonitorsArgs AdminScope [goldenParty "mon-a", goldenParty "mon-b"]
+  , UpdateAllowedRelayersArgs [goldenParty "relayer-a", goldenParty "relayer-b"]
+  ]
+
+sampleScopeMonitorArgs : [IntentArgs]
+sampleScopeMonitorArgs =
+  [ UpdateMonitorsArgs AdminScope [goldenParty "mon-a"]
+  , UpdateMonitorsArgs MovementScope [goldenParty "move-a"]
+  , UpdateMonitorsArgs SupplyScope []
+  , UpdateMonitorsArgs BlocklistScope [goldenParty "blocklist"]
+  , UpdateMonitorsArgs PauseScope [goldenParty "pause"]
+  , UpdateMonitorsArgs KeyRotationScope [goldenParty "key-rotation"]
+  , UpdateMonitorsArgs MintConfigScope [goldenParty "mint-a", goldenParty "mint-b"]
+  ]
+
+sampleSignerKeys : SignerKeyConfig
+sampleSignerKeys = SignerKeyConfig with keys = ["02abcdef", "03fedcba"]; threshold = 2
+
+-- | Encodes each variant inside a fixed envelope so a decode failure points at
+-- the variant rather than the surrounding fields.
+assertRoundTrip : IntentArgs -> Script ()
+assertRoundTrip args = do
+  let intent = goldenIntent with args
+  decodeIntentPayload (encodeIntentPayload intent) === Right intent
+
+assertDecodeFails : (Text, BytesHex) -> Script ()
+assertDecodeFails (label, payload) =
+  case decodeIntentPayload payload of
+    Left _ -> pure ()
+    Right decoded ->
+      assertFail (label <> ": expected decode failure, got " <> show decoded)
