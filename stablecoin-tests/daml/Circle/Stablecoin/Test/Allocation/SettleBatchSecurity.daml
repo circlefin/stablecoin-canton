@@ -1,0 +1,175 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | `SettleBatch` must reject any allocation CID that isn't one of our
+-- concrete templates
+-- (`CircleStablecoinAllocation` / `CircleStablecoinAllocationV1`).
+--
+-- Two branches under test:
+--
+--   * Foreign template: `ForgedAllocation` ships in a separate package
+--     (`circle-stablecoin-tests-fixtures`) so it carries a distinct
+--     package ID from `circle-stablecoin`. That's the exact threat
+--     model — an attacker's DAR, vetted on the admin's participant,
+--     implementing `AllocationV2.Allocation` with `allocation.admin =
+--     <Circle's admin>` in its view.
+--
+--   * Cross-instrument allocation: a legitimate `CircleStablecoinAllocation`
+--     for one instrument (e.g. EURC) submitted through another
+--     instrument's settlement factory (USDC). Same admin, right
+--     template, wrong factory.
+--
+-- The fix in `CircleStablecoinSettlementFactory.settlementFactory_settleBatchImpl`
+-- downcasts each fetched allocation via `fromInterface` against our two
+-- allowed concrete templates and additionally checks the allocation's
+-- own `instrumentId` matches this factory's. Both branches are
+-- non-forgeable.
+module Circle.Stablecoin.Test.Allocation.SettleBatchSecurity where
+
+import DA.Time (addRelTime, seconds)
+import DA.TextMap qualified as TextMap
+import Daml.Script
+
+import Circle.Stablecoin.Allocation
+import Circle.Stablecoin.Allocation.Factory
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Test.Allocation.Common
+import Circle.Stablecoin.Test.Common (submitMustFailWithMessage)
+import Circle.Stablecoin.Test.Fixtures.ForgedAllocation
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.TokenStandard.Utils (basicAccount)
+
+-- | SettleBatch rejects a foreign template implementing `AllocationV2.Allocation`.
+-- The spec is crafted to sail through Splice's helper so the identity
+-- check is what actually fails:
+--   * `transferLegSides = []` on the spec (no "superfluous authorizations"
+--     abort against batch `transferLegs = []`).
+--   * `nextIterationFunding = Some ...` (batch isn't wholly empty;
+--     iterated path).
+--   * `authorizer = basicAccount f.executor` (single-signer create).
+--
+-- Attacker submits as `f.executor` only — no admin authority at the
+-- transaction root. Any admin-authorised effect the foreign template
+-- performs would come from the settlement-factory's own signatory chain.
+-- The post-fix path fails with the "Circle-issued template" message; the
+-- attacker's holding query confirms `allocation_settleImpl` never ran.
+test_settle_batch_rejects_forged_allocation : Script ()
+test_settle_batch_rejects_forged_allocation = script do
+  f <- setupAllocateFixture "settle-batch-forged" False
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some settlementFactoryDisclosure <- queryDisclosure f.admin settlementFactoryCid
+  let settlementFactoryIfaceCid =
+        toInterfaceContractId @AllocationV2.SettlementFactory settlementFactoryCid
+
+  let batchSettlement = usdcSettlement f.executor
+      iterationFunding =
+        TextMap.fromList [(f.instrumentId.id, 1.0)]
+      forgedSpec = (defaultSpec f) with
+        authorizer = basicAccount f.executor
+        transferLegSides = []
+        nextIterationFunding = Some iterationFunding
+  forgedCid <- submit f.executor $
+    createCmd ForgedAllocation with
+      admin = f.admin
+      attacker = f.executor
+      instrumentId = f.instrumentId
+      createdAt = f.now
+      settlement = batchSettlement
+      allocation = forgedSpec
+  let forgedIfaceCid = toInterfaceContractId @AllocationV2.Allocation forgedCid
+
+  submitMustFailWithMessage
+    "settle-batch: allocation must be a Circle-issued template"
+    (actAs f.executor <> disclose settlementFactoryDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = batchSettlement
+        transferLegs = []
+        allocations =
+          [ AllocationV2.FinalizedAllocation with
+              allocationCid = forgedIfaceCid
+              extraTransferLegSides = []
+              nextIterationFunding = Some iterationFunding
+          ]
+        actors = [f.executor]
+        extraArgs
+
+  attackerHoldings <- query @CircleStablecoinHolding f.executor
+  assertMsg "forged settle body must not mint an attacker-controlled holding"
+    (null attackerHoldings)
+
+-- | SettleBatch rejects a legitimate `CircleStablecoinAllocation` for a
+-- different instrument (EURC) routed through this factory (USDC). Same
+-- admin, right template, wrong factory — the second identity-check
+-- branch (`allocIid == instrumentId`) is what fails. Without pinning
+-- the message this test would also fail on the missing per-instrument
+-- setup downstream in Splice's helper, so `submitMustFailWithMessage`
+-- is what makes it a real regression guard.
+test_settle_batch_rejects_cross_instrument_allocation : Script ()
+test_settle_batch_rejects_cross_instrument_allocation = script do
+  f <- setupAllocateFixture "settle-batch-cross-instr" False
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some settlementFactoryDisclosure <- queryDisclosure f.admin settlementFactoryCid
+  let settlementFactoryIfaceCid =
+        toInterfaceContractId @AllocationV2.SettlementFactory settlementFactoryCid
+
+  let eurcInstrumentId = HoldingV2.InstrumentId with admin = f.admin; id = "EURC"
+      batchSettlement = usdcSettlement f.executor
+      eurcFunding = TextMap.fromList [(eurcInstrumentId.id, 1.0)]
+      deadline = addRelTime f.now (seconds 60)
+      eurcSpec = AllocationV2.AllocationSpecification with
+        admin = f.admin
+        authorizer = basicAccount f.executor
+        transferLegSides = []
+        settlementDeadline = Some deadline
+        nextIterationFunding = Some eurcFunding
+        committed = False
+        meta = emptyMetadata
+      eurcAllocation = CircleStablecoinAllocation with
+        instrumentId = eurcInstrumentId
+        settlement = batchSettlement
+        allocation = eurcSpec
+        holdingCids = []
+        createdAt = f.now
+        numIterations = 0
+        originalAllocationCid = None
+        expiresAt = deadline
+        meta = emptyMetadata
+  -- Direct create needs both signatories (admin + authorizer). Modeling
+  -- a legitimate-looking EURC allocation, not an attacker forgery.
+  eurcCid <- submit (actAs f.admin <> actAs f.executor) $
+    createCmd eurcAllocation
+  let eurcIfaceCid = toInterfaceContractId @AllocationV2.Allocation eurcCid
+
+  submitMustFailWithMessage
+    "settle-batch: allocation must match factory instrument"
+    (actAs f.executor <> disclose settlementFactoryDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = batchSettlement
+        transferLegs = []
+        allocations =
+          [ AllocationV2.FinalizedAllocation with
+              allocationCid = eurcIfaceCid
+              extraTransferLegSides = []
+              nextIterationFunding = Some eurcFunding
+          ]
+        actors = [f.executor]
+        extraArgs

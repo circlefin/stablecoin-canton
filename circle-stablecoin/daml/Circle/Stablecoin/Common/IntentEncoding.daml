@@ -1,0 +1,544 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Signed intent serialization boundary.
+--
+-- The payload is a packed big-endian byte string, not text. Lengths replace
+-- delimiters, so no field value can forge a field boundary and no escaping is
+-- required on either side of the wire. Every integer is fixed width and every
+-- variable-length value carries a 4-byte length prefix.
+--
+-- This mirrors the shape Circle already uses for cross-chain signed payloads
+-- (magic, version, fixed-width fields, explicit length prefixes) and the shape
+-- DA's own Daml bridge decodes on-ledger. See `docs/intent-payload.md`.
+--
+-- The decoder is what makes the encoder checkable. `decodeIntentPayload` after
+-- `encodeIntentPayload` is the identity, so a failing round trip is evidence of
+-- a collision, and a collision would let one legitimately obtained signature
+-- authorize a second, different intent. The tests exercise representative
+-- values per constructor, which is evidence of injectivity rather than a proof
+-- over every possible field value.
+module Circle.Stablecoin.Common.IntentEncoding (
+  SignedIntent(..),
+  IntentHeader(..),
+  Reader,
+  intentDomain,
+  intentMagic,
+  intentEncodingVersion,
+  maxExpiryMicros,
+  maxPayloadBytes,
+  maxListElements,
+  encodeIntentPayload,
+  intentSigningDigest,
+  payloadSigningDigest,
+  encodeIntentArgs,
+  decodeIntentPayload,
+  decodeIntentHeader,
+  decodeIntentArgs,
+  intentArgsTag,
+) where
+
+import DA.Crypto.Text (
+    byteCount, fromHex, isHex, keccak256, numericViaStringFromHex,
+    numericViaStringToHex, packHexBytes, sha256, sliceHexBytes, toHex,
+  )
+import DA.Date (Month(..), date)
+import DA.Time (addRelTime, convertMicrosecondsToRelTime, convertRelTimeToMicroseconds, subTime, time)
+import DA.Optional (fromSomeNote)
+import DA.Text qualified as Text
+
+import Circle.Stablecoin.Common.Types
+
+-- | Largest payload the decoder accepts, in bytes.
+maxPayloadBytes : Int
+maxPayloadBytes = 32768
+
+-- | Largest number of elements any length-prefixed list may declare.
+--
+-- Sized against `maxPayloadBytes`: raising this without raising that one makes
+-- the size cap bind first, so a list stops short of the count stated here.
+-- Raising `maxPayloadBytes` alone changes nothing.
+--
+-- Reading is linear in the payload per element, so this also bounds how long
+-- a payload at `maxPayloadBytes` takes to decode.
+maxListElements : Int
+maxListElements = 64
+
+-- | The string the domain separator is derived from.
+--
+-- Part of the wire contract: changing it changes the magic, which invalidates
+-- every payload signed before the change.
+intentDomain : Text
+intentDomain = "circle.stablecoin.SignedIntent"
+
+-- | Domain separator: the first 4 bytes of `keccak256` over `intentDomain`.
+--
+-- Binding this into the signed bytes stops a payload signed for this choice
+-- being replayed against any other intent-verifying choice that happens to
+-- share an envelope shape, even when the two verify against the same keys.
+--
+-- Derived rather than written out, so the value cannot drift from the string it
+-- claims to come from. It currently evaluates to `915d7818`, which is the value
+-- an off-ledger encoder needs; `test_intent_magic_value` pins that, since
+-- already-signed payloads depend on it.
+intentMagic : BytesHex
+intentMagic = case sliceHexBytes (keccak256 (toHex intentDomain)) 1 5 of
+  Right magic -> magic
+  Left err -> error ("intent magic derivation failed: " <> err)
+
+-- | Encoding version. Append-only: bump when the layout changes so that
+-- payloads signed under an older layout are rejected rather than
+-- reinterpreted.
+intentEncodingVersion : Int
+intentEncodingVersion = 1
+
+-- | The complete set of fields bound into an admin-intent signature.
+--
+-- Binding the instrument, actor, nonce, and expiry (not just `args`) scopes a
+-- pre-authorized signature to one action, on one instrument, by one actor, usable once,
+-- before a signer-chosen deadline. Without these fields a captured signature
+-- could be replayed at later nonces or relayed with an attacker-chosen expiry.
+data SignedIntent = SignedIntent
+  with
+    instrumentAdmin : Party
+    instrumentId : Text
+    actor : Party
+    nonce : Int
+    expiresAt : Time
+    args : IntentArgs
+  deriving (Eq, Show)
+
+-- | Envelope fields that precede the arguments.
+data IntentHeader = IntentHeader
+  with
+    instrumentAdmin : Party
+    instrumentId : Text
+    actor : Party
+    nonce : Int
+    expiresAt : Time
+  deriving (Eq, Show)
+
+-- | Encodes the full signed intent as packed big-endian bytes.
+encodeIntentPayload : SignedIntent -> BytesHex
+encodeIntentPayload intent =
+  intentMagic
+    <> uint32 intentEncodingVersion
+    <> lengthPrefixedParty intent.instrumentAdmin
+    <> lengthPrefixedText intent.instrumentId
+    <> lengthPrefixedParty intent.actor
+    <> uint64 intent.nonce
+    <> uint64 (microsSinceEpoch intent.expiresAt)
+    <> encodeIntentArgs intent.args
+
+-- | Hashes the complete encoded payload before raw ECDSA verification.
+--
+-- `secp256k1WithEcdsaOnly` performs no hashing of its own, so this digest is
+-- exactly what the offline signer signs, as a prehashed input.
+intentSigningDigest : SignedIntent -> BytesHex
+intentSigningDigest =
+  payloadSigningDigest . encodeIntentPayload
+
+-- | Digest over a payload as received, which is what the choice verifies.
+--
+-- Hashing the received bytes rather than re-encoding from typed arguments is
+-- what removes the byte-identity requirement: an off-ledger encoder only has to
+-- produce bytes that decode to the intended intent, not bytes identical to this
+-- encoder's output.
+payloadSigningDigest : BytesHex -> BytesHex
+payloadSigningDigest = sha256
+
+-- | Encodes the argument variant: a 2-byte tag followed by the constructor's
+-- fields in declaration order.
+encodeIntentArgs : IntentArgs -> BytesHex
+encodeIntentArgs args =
+  uint16 (intentArgsTag args) <> body
+  where
+    body = case args of
+      IncrementMinterAllowanceArgs increment -> amount increment
+      ConfigureMinterArgs allowance -> amount allowance
+      RemoveMinterArgs -> ""
+      ConfigureControllerArgs minterController minter ->
+        lengthPrefixedParty minterController <> lengthPrefixedParty minter
+      RemoveControllerArgs minterController -> lengthPrefixedParty minterController
+      PauseArgs -> ""
+      UnpauseArgs -> ""
+      BlocklistArgs target -> lengthPrefixedParty target
+      UnblocklistArgs target -> lengthPrefixedParty target
+      UpdateMasterMinterArgs newMasterMinter newSignerKeys ->
+        lengthPrefixedParty newMasterMinter <> signerKeyConfig newSignerKeys
+      UpdateBlocklisterArgs newBlocklister newSignerKeys ->
+        lengthPrefixedParty newBlocklister <> signerKeyConfig newSignerKeys
+      UpdateUnblocklisterArgs newUnblocklister newSignerKeys ->
+        lengthPrefixedParty newUnblocklister <> signerKeyConfig newSignerKeys
+      UpdatePauserArgs newPauser newSignerKeys ->
+        lengthPrefixedParty newPauser <> signerKeyConfig newSignerKeys
+      ProposeOwnerTransferArgs newOwner newSignerKeys ->
+        lengthPrefixedParty newOwner <> signerKeyConfig newSignerKeys
+      AcceptOwnershipArgs -> ""
+      CancelOwnerTransferArgs -> ""
+      SetAuthorizedSignerKeyArgs party keys threshold ->
+        lengthPrefixedParty party <> hexList keys <> uint64 threshold
+      UpdateMetadataUpdaterArgs newMetadataUpdater newSignerKeys ->
+        lengthPrefixedParty newMetadataUpdater <> signerKeyConfig newSignerKeys
+      UpdateMetadataArgs newName newSymbol newCurrency ->
+        lengthPrefixedText newName
+          <> lengthPrefixedText newSymbol
+          <> lengthPrefixedText newCurrency
+      UpdateMonitorsArgs scope newMonitors ->
+        uint8 (monitorScopeCode scope) <> partyList newMonitors
+      UpdateAllowedRelayersArgs newAllowedRelayers ->
+        partyList newAllowedRelayers
+
+-- | Wire tag for each argument variant.
+--
+-- Deliberately explicit rather than derived from constructor position: a tag
+-- change invalidates every pre-signed intent and requires a coordinated wire
+-- format update, so the mapping is stated where a reviewer sees it in the diff.
+intentArgsTag : IntentArgs -> Int
+intentArgsTag args = case args of
+  IncrementMinterAllowanceArgs _ -> 0
+  ConfigureMinterArgs _ -> 1
+  RemoveMinterArgs -> 2
+  ConfigureControllerArgs _ _ -> 3
+  RemoveControllerArgs _ -> 4
+  PauseArgs -> 5
+  UnpauseArgs -> 6
+  BlocklistArgs _ -> 7
+  UnblocklistArgs _ -> 8
+  UpdateMasterMinterArgs _ _ -> 9
+  UpdateBlocklisterArgs _ _ -> 10
+  UpdateUnblocklisterArgs _ _ -> 11
+  UpdatePauserArgs _ _ -> 12
+  ProposeOwnerTransferArgs _ _ -> 13
+  AcceptOwnershipArgs -> 14
+  CancelOwnerTransferArgs -> 15
+  SetAuthorizedSignerKeyArgs {} -> 16
+  UpdateMetadataUpdaterArgs _ _ -> 17
+  UpdateMetadataArgs {} -> 18
+  UpdateMonitorsArgs _ _ -> 19
+  UpdateAllowedRelayersArgs _ -> 20
+
+-- | Wire code for each monitor scope, stated explicitly for the same reason
+-- as `intentArgsTag`.
+monitorScopeCode : MonitorScope -> Int
+monitorScopeCode scope = case scope of
+  AdminScope -> 0
+  MovementScope -> 1
+  SupplyScope -> 2
+  BlocklistScope -> 3
+  PauseScope -> 4
+  KeyRotationScope -> 5
+  MintConfigScope -> 6
+
+monitorScopeFromCode : Int -> Either Text MonitorScope
+monitorScopeFromCode code = case code of
+  0 -> Right AdminScope
+  1 -> Right MovementScope
+  2 -> Right SupplyScope
+  3 -> Right BlocklistScope
+  4 -> Right PauseScope
+  5 -> Right KeyRotationScope
+  6 -> Right MintConfigScope
+  _ -> Left ("intent decoding: unknown monitor scope: " <> show code)
+
+-- Encoding primitives -------------------------------------------------------
+
+uint8 : Int -> BytesHex
+uint8 = packedUint 1
+
+uint16 : Int -> BytesHex
+uint16 = packedUint 2
+
+uint32 : Int -> BytesHex
+uint32 = packedUint 4
+
+uint64 : Int -> BytesHex
+uint64 value
+  | value < 0 = error ("intent encoding: negative integer: " <> show value)
+  | otherwise = toHex value
+
+-- | `toHex` on an `Int` is always 8 bytes big-endian, so narrowing to a
+-- smaller width keeps the low-order bytes. Values that do not fit are a
+-- programming error rather than untrusted input, so they abort.
+packedUint : Int -> Int -> BytesHex
+packedUint width value
+  | value < 0 = error ("intent encoding: negative integer: " <> show value)
+  | value >= 256 ^ width = error ("intent encoding: value too wide: " <> show value)
+  | otherwise =
+      fromSomeNote "intent encoding: pack failed" (packHexBytes (toHex value) width)
+
+lengthPrefixedText : Text -> BytesHex
+lengthPrefixedText value =
+  let encoded = toHex value
+  in uint32 (byteCount encoded) <> encoded
+
+lengthPrefixedParty : Party -> BytesHex
+lengthPrefixedParty = lengthPrefixedText . partyToText
+
+hexList : [Text] -> BytesHex
+hexList values =
+  uint32 (length values) <> mconcat (map lengthPrefixedText values)
+
+partyList : [Party] -> BytesHex
+partyList values =
+  uint32 (length values) <> mconcat (map lengthPrefixedParty values)
+
+signerKeyConfig : SignerKeyConfig -> BytesHex
+signerKeyConfig config =
+  hexList config.keys <> uint64 config.threshold
+
+-- | Amounts carry their own precision instead of assuming the instrument's.
+--
+-- A fixed scale cannot be generic: the scaled mantissa has to pass through a
+-- 64-bit `Int`, so scale 10 caps out around 9.2e8 whole units. That is fine for
+-- a 10dp asset with a small supply and wrong for a 6dp asset with a large one,
+-- and picking per instrument would force the decoder to know each instrument's
+-- decimals before it can read the bytes.
+--
+-- `numericViaStringToHex` is exact across the whole `Decimal` range at any
+-- precision, and Daml normalises trailing zeros, so a value has one encoding
+-- here. The length prefix keeps the framing unambiguous.
+--
+-- Sign and magnitude are encoded faithfully. Rejecting negative or oversized
+-- amounts is dispatch's job, not the wire format's; doing it here would abort
+-- before signature verification instead of failing as a typed rejection.
+amount : Decimal -> BytesHex
+amount value =
+  let encoded = numericViaStringToHex value
+  in uint32 (byteCount encoded) <> encoded
+
+epoch : Time
+epoch = time (date 1970 Jan 1) 0 0 0
+
+-- | Largest instant Daml's `Time` can represent, as microseconds since the
+-- epoch: 9999-12-31T23:59:59.999999Z.
+--
+-- Derived rather than written out. Decoding has to bound-check against this
+-- before building a `Time`, because the underlying conversion raises an
+-- arithmetic error rather than failing softly.
+maxExpiryMicros : Int
+maxExpiryMicros =
+  microsSinceEpoch (time (date 9999 Dec 31) 23 59 59) + 999999
+
+microsSinceEpoch : Time -> Int
+microsSinceEpoch value =
+  convertRelTimeToMicroseconds (subTime value epoch)
+
+-- Decoding ------------------------------------------------------------------
+
+-- | Cursor into the payload: the payload itself and the next 1-based byte.
+data Reader = Reader
+  with
+    payload : BytesHex
+    offset : Int
+
+-- | Decodes a payload produced by `encodeIntentPayload`.
+--
+-- Total: every malformed input yields `Left` rather than aborting. Trailing
+-- bytes are rejected, so a payload has exactly one interpretation and cannot
+-- carry content the decoder ignored but the signer approved.
+decodeIntentPayload : BytesHex -> Either Text SignedIntent
+decodeIntentPayload payload = do
+  (header, reader) <- decodeIntentHeader payload
+  args <- decodeIntentArgs reader
+  Right SignedIntent with
+    instrumentAdmin = header.instrumentAdmin
+    instrumentId = header.instrumentId
+    actor = header.actor
+    nonce = header.nonce
+    expiresAt = header.expiresAt
+    args
+
+-- | Decodes the envelope up to the arguments, returning the reader positioned
+-- at the argument tag.
+--
+-- Split from the arguments so a caller can authenticate the payload before
+-- decoding the attacker-controlled, variable-length remainder.
+decodeIntentHeader : BytesHex -> Either Text (IntentHeader, Reader)
+decodeIntentHeader payload
+  | len > 2 * maxPayloadBytes =
+      Left "intent decoding: payload too large"
+  | len % 2 /= 0 || not (isHex payload) =
+      Left "intent decoding: payload is not hex"
+  | otherwise = do
+      let reader = Reader with payload; offset = 1
+      (magic, reader1) <- takeBytes reader 4
+      if magic /= intentMagic
+        then Left ("intent decoding: magic mismatch: " <> magic)
+        else do
+          (version, reader2) <- takeUint reader1 4
+          if version /= intentEncodingVersion
+            then Left ("intent decoding: unsupported version: " <> show version)
+            else do
+              (instrumentAdmin, reader3) <- takeParty reader2
+              (instrumentId, reader4) <- takeText reader3
+              (actor, reader5) <- takeParty reader4
+              (nonce, reader6) <- takeUint reader5 8
+              (micros, reader7) <- takeUint reader6 8
+              -- No lower bound: `fromHex` yields `None` for anything above Int64
+              -- max, so `takeUint` cannot produce a negative in the first place.
+              if micros > maxExpiryMicros
+                then Left ("intent decoding: expiry out of range: " <> show micros)
+                else Right
+                  ( IntentHeader with
+                      instrumentAdmin
+                      instrumentId
+                      actor
+                      nonce
+                      expiresAt = addMicros micros
+                  , reader7
+                  )
+  where
+    len = Text.length payload
+
+-- | Decodes the arguments from a reader left by `decodeIntentHeader`.
+decodeIntentArgs : Reader -> Either Text IntentArgs
+decodeIntentArgs reader = do
+  (args, final) <- takeArgs reader
+  if final.offset - 1 /= byteCount final.payload
+    then Left "intent decoding: trailing bytes"
+    else Right args
+
+addMicros : Int -> Time
+addMicros micros =
+  addRelTime epoch (convertMicrosecondsToRelTime micros)
+
+-- | `decodeIntentHeader` validates the payload's hex once, so this slices
+-- directly rather than through `sliceHexBytes`, which revalidates the whole
+-- payload on every call.
+takeBytes : Reader -> Int -> Either Text (BytesHex, Reader)
+takeBytes reader count =
+  let slice = Text.substring ((reader.offset - 1) * 2) (count * 2) reader.payload
+  in if Text.length slice /= count * 2
+    then Left "intent decoding: unexpected end of payload"
+    else Right (slice, Reader with payload = reader.payload; offset = reader.offset + count)
+
+takeUint : Reader -> Int -> Either Text (Int, Reader)
+takeUint reader count = do
+  (slice, next) <- takeBytes reader count
+  case fromHex @(Optional Int) slice of
+    Some value -> Right (value, next)
+    None -> Left ("intent decoding: malformed integer: " <> slice)
+
+takeText : Reader -> Either Text (Text, Reader)
+takeText reader = do
+  (len, afterLen) <- takeUint reader 4
+  if len == 0
+    then Right ("", afterLen)
+    else do
+      (slice, next) <- takeBytes afterLen len
+      case fromHex @(Optional Text) slice of
+        Some value -> Right (value, next)
+        None -> Left ("intent decoding: malformed text: " <> slice)
+
+takeParty : Reader -> Either Text (Party, Reader)
+takeParty reader = do
+  (value, next) <- takeText reader
+  case partyFromText value of
+    Some party -> Right (party, next)
+    None -> Left ("intent decoding: malformed party: " <> value)
+
+takeAmount : Reader -> Either Text (Decimal, Reader)
+takeAmount reader = do
+  (len, afterLen) <- takeUint reader 4
+  (slice, next) <- takeBytes afterLen len
+  case numericViaStringFromHex @10 slice of
+    Some value -> Right (value, next)
+    None -> Left ("intent decoding: malformed amount: " <> slice)
+
+takeHexList : Reader -> Either Text ([Text], Reader)
+takeHexList = takeList takeText
+
+takePartyList : Reader -> Either Text ([Party], Reader)
+takePartyList = takeList takeParty
+
+-- | Reads a count-prefixed list, rejecting a declared count above
+-- `maxListElements` before any element is read.
+takeList :
+  (Reader -> Either Text (a, Reader)) -> Reader -> Either Text ([a], Reader)
+takeList step reader = do
+  (count, afterCount) <- takeUint reader 4
+  if count > maxListElements
+    then Left ("intent decoding: too many list elements: " <> show count)
+    else takeRepeated step count afterCount
+
+takeRepeated :
+  (Reader -> Either Text (a, Reader)) -> Int -> Reader -> Either Text ([a], Reader)
+takeRepeated step count reader
+  | count < 0 = Left "intent decoding: negative element count"
+  | count == 0 = Right ([], reader)
+  | otherwise = do
+      (value, next) <- step reader
+      (rest, final) <- takeRepeated step (count - 1) next
+      Right (value :: rest, final)
+
+takeSignerKeyConfig : Reader -> Either Text (SignerKeyConfig, Reader)
+takeSignerKeyConfig reader = do
+  (keys, afterKeys) <- takeHexList reader
+  (threshold, next) <- takeUint afterKeys 8
+  Right ((SignerKeyConfig with keys; threshold), next)
+
+takeArgs : Reader -> Either Text (IntentArgs, Reader)
+takeArgs reader = do
+  (tag, afterTag) <- takeUint reader 2
+  case tag of
+    0 -> mapFst IncrementMinterAllowanceArgs <$> takeAmount afterTag
+    1 -> mapFst ConfigureMinterArgs <$> takeAmount afterTag
+    2 -> Right (RemoveMinterArgs, afterTag)
+    3 -> do
+      (minterController, next1) <- takeParty afterTag
+      (minter, next2) <- takeParty next1
+      Right ((ConfigureControllerArgs with minterController; minter), next2)
+    4 -> mapFst RemoveControllerArgs <$> takeParty afterTag
+    5 -> Right (PauseArgs, afterTag)
+    6 -> Right (UnpauseArgs, afterTag)
+    7 -> mapFst BlocklistArgs <$> takeParty afterTag
+    8 -> mapFst UnblocklistArgs <$> takeParty afterTag
+    9 -> takeRoleRotation UpdateMasterMinterArgs afterTag
+    10 -> takeRoleRotation UpdateBlocklisterArgs afterTag
+    11 -> takeRoleRotation UpdateUnblocklisterArgs afterTag
+    12 -> takeRoleRotation UpdatePauserArgs afterTag
+    13 -> takeRoleRotation ProposeOwnerTransferArgs afterTag
+    14 -> Right (AcceptOwnershipArgs, afterTag)
+    15 -> Right (CancelOwnerTransferArgs, afterTag)
+    16 -> do
+      (party, next1) <- takeParty afterTag
+      (keys, next2) <- takeHexList next1
+      (threshold, next3) <- takeUint next2 8
+      Right ((SetAuthorizedSignerKeyArgs with party; keys; threshold), next3)
+    17 -> takeRoleRotation UpdateMetadataUpdaterArgs afterTag
+    18 -> do
+      (newName, next1) <- takeText afterTag
+      (newSymbol, next2) <- takeText next1
+      (newCurrency, next3) <- takeText next2
+      Right ((UpdateMetadataArgs with newName; newSymbol; newCurrency), next3)
+    19 -> do
+      (code, next1) <- takeUint afterTag 1
+      scope <- monitorScopeFromCode code
+      (newMonitors, next2) <- takePartyList next1
+      Right ((UpdateMonitorsArgs with scope; newMonitors), next2)
+    20 -> mapFst UpdateAllowedRelayersArgs <$> takePartyList afterTag
+    _ -> Left ("intent decoding: unknown argument tag: " <> show tag)
+
+takeRoleRotation :
+  (Party -> SignerKeyConfig -> IntentArgs) -> Reader -> Either Text (IntentArgs, Reader)
+takeRoleRotation build reader = do
+  (party, afterParty) <- takeParty reader
+  (config, next) <- takeSignerKeyConfig afterParty
+  Right (build party config, next)
+
+mapFst : (a -> b) -> (a, c) -> (b, c)
+mapFst f (value, rest) = (f value, rest)

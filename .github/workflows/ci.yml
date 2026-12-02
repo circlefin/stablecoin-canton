@@ -1,0 +1,106 @@
+# Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: CI
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pre-commit
+        run: pip install pre-commit==4.2.0
+
+      # https://pre-commit.com/#managing-ci-caches — key must include Python + config hash
+      - name: Set pre-commit cache key
+        run: echo "PY=$(python -VV | sha256sum | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Cache pre-commit environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit|${{ env.PY }}|${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: Run pre-commit
+        run: make lint
+
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository code
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set up Java 21
+        uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a # v5.5.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      # Keyed on everything that decides what lands in ~/.dpm: the dpm pin in
+      # install-dpm.sh and the component pins in the Daml manifests.
+      - name: Cache dpm and compiler components
+        id: dpm-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.dpm
+          key: ${{ runner.os }}-dpm-${{ hashFiles('scripts/install-dpm.sh', 'multi-package.yaml', '*/daml.yaml') }}
+
+      # This pulls the dpm binary on its own, pinned by digest.
+      - name: Install pinned dpm
+        run: ./scripts/install-dpm.sh
+
+      - name: Add dpm to PATH
+        run: echo "$HOME/.dpm/bin" >> "$GITHUB_PATH"
+
+      # Installs the components pinned in multi-package.yaml and each
+      # daml.yaml, and nothing else. Without this `dpm build` reports the
+      # pinned component as not installed.
+      - name: Install pinned compiler components
+        run: dpm install
+
+      - name: Run verification suite
+        run: make verify
+
+      # Last, so it covers anything the build or the tests fetched, and so it
+      # runs before the cache is saved at the end of the job.
+      - name: Assert no proprietary components were installed
+        if: always()
+        run: |
+          found=$(find ~/.dpm \( -iname '*canton-open-source*' -o -iname '*scribe*' \
+            -o -iname '*daml-shell*' \) -print -quit)
+          if [[ -n "$found" ]]; then
+            echo "::error::proprietary component present in ~/.dpm: $found"
+            exit 1
+          fi
+          echo "ok: ~/.dpm holds no proprietary components"

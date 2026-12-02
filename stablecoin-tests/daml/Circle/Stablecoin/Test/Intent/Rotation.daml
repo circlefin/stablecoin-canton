@@ -1,0 +1,1257 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Privileged-role rotation intent tests (master minter, pauser, blocklister, unblocklister, metadata updater).
+module Circle.Stablecoin.Test.Intent.Rotation where
+
+import DA.Assert ((===))
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.Text qualified as Text
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (
+    queryBlocklistEntries,
+    usdcInstrumentId,
+  )
+import Circle.Stablecoin.Test.Intent.Common
+import Circle.Stablecoin.Common.Types
+
+test_intent_master_minter_rotation_replaces_role_registers_keys_and_emits_event : Script ()
+test_intent_master_minter_rotation_replaces_role_registers_keys_and_emits_event = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newMasterMinterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-master-minter" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  newMasterMinter <- allocateParty "role-rotation-master-minter-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with
+        keys = [newMasterMinterKey.publicKey]
+        threshold = 1
+      args = UpdateMasterMinterArgs newMasterMinter config
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree
+    "masterMinter" fixture.masterMinter newMasterMinter
+  Some (stateCid, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.masterMinter === newMasterMinter
+  Map.lookup newMasterMinter state.authorizedSignerKeys === Some config
+  Map.lookup newMasterMinter state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.masterMinter state.authorizedSignerKeys === None
+  Map.lookup fixture.masterMinter state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+  isAuthorizedIntentActor state newMasterMinter
+    (ConfigureControllerArgs fixture.owner fixture.owner) === True
+  isAuthorizedIntentActor state fixture.masterMinter
+    (ConfigureControllerArgs fixture.owner fixture.owner) === False
+
+  minterController <- allocateParty "role-rotation-master-minter-controller"
+  minter <- allocateParty "role-rotation-master-minter-minter"
+  let configureArgs = ConfigureControllerArgs minterController minter
+  configureSignature <- signIntent
+    fixture.admin newMasterMinter newMasterMinterKey.privateKey 0 expiresAt
+    configureArgs
+  configuredStateCid <- submitIntent
+    fixture.admin fixture.relayer stateCid newMasterMinter configureArgs
+    expiresAt 0 [(0, configureSignature)]
+  Some configuredState <- queryContractId fixture.admin configuredStateCid
+  assertControllerBinding configuredState minterController minter
+  Map.lookup newMasterMinter configuredState.authorizedSignerNonces === Some 1
+
+-- | `updateMasterMinter` does not check `paused`. In `createIntentState`,
+-- masterMinter = owner (so the old holder is owner, whose key stays
+-- registered because owner still holds other roles); pauser has a separate
+-- key. Asserts the full rotation contract, mirroring
+-- `test_intent_master_minter_rotation_replaces_role_registers_keys_and_emits_event`.
+test_intent_update_master_minter_succeeds_while_paused : Script ()
+test_intent_update_master_minter_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  newMasterMinterKey <- secp256k1generatekeypair
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "update-mm-paused" ownerKey.publicKey pauserKey.publicKey
+  newMasterMinter <- allocateParty "update-mm-paused-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newSignerConfig = SignerKeyConfig with
+        keys = [newMasterMinterKey.publicKey]; threshold = 1
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  _ <- submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0
+    [(0, pauseSig)]
+  let args = UpdateMasterMinterArgs newMasterMinter newSignerConfig
+  sig <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  Some (pausedStateCid, _) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  tree <- submitIntentTree admin relayer pausedStateCid owner args expiresAt 0
+    [(0, sig)]
+  assertRoleRotatedEvent tree "masterMinter" owner newMasterMinter
+  Some (_, nextState) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  nextState.paused === True
+  nextState.masterMinter === newMasterMinter
+  Map.lookup newMasterMinter nextState.authorizedSignerKeys === Some newSignerConfig
+  Map.lookup newMasterMinter nextState.authorizedSignerNonces === Some 0
+  Map.member owner nextState.authorizedSignerKeys === True
+  Map.lookup owner nextState.authorizedSignerNonces === Some 1
+
+test_intent_pauser_rotation_replaces_role_registers_keys_and_emits_event : Script ()
+test_intent_pauser_rotation_replaces_role_registers_keys_and_emits_event = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newPauserKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-pauser" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  newPauser <- allocateParty "role-rotation-pauser-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [newPauserKey.publicKey]; threshold = 1
+      args = UpdatePauserArgs newPauser config
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree "pauser" fixture.pauser newPauser
+  Some (stateCid, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.pauser === newPauser
+  Map.lookup newPauser state.authorizedSignerKeys === Some config
+  Map.lookup newPauser state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.pauser state.authorizedSignerKeys === None
+  Map.lookup fixture.pauser state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+
+  newPauserSignature <- signIntent
+    fixture.admin newPauser newPauserKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent
+    fixture.admin fixture.relayer stateCid newPauser PauseArgs expiresAt 0
+    [(0, newPauserSignature)]
+  Some pausedState <- queryContractId fixture.admin pausedStateCid
+  pausedState.paused === True
+  Map.lookup newPauser pausedState.authorizedSignerNonces === Some 1
+  oldPauserSignature <- signIntent
+    fixture.admin fixture.pauser pauserKey.privateKey 0 expiresAt UnpauseArgs
+  submitIntentMustFail
+    fixture.admin fixture.relayer pausedStateCid fixture.pauser UnpauseArgs
+    expiresAt 0 [(0, oldPauserSignature)]
+  Some unchangedState <- queryContractId fixture.admin pausedStateCid
+  unchangedState.paused === True
+  Map.lookup fixture.pauser unchangedState.authorizedSignerKeys === None
+  Map.lookup fixture.pauser unchangedState.authorizedSignerNonces === Some 0
+
+-- | `updatePauser` does not check `paused` (spec 5.1.1). Distinct from the
+-- other role rotations because the outgoing pauser has no other role, so
+-- the shared signer-key GC deletes its key from `authorizedSignerKeys`
+-- while the nonce is preserved to prevent replay after a re-add.
+test_intent_update_pauser_succeeds_while_paused : Script ()
+test_intent_update_pauser_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  newPauserKey <- secp256k1generatekeypair
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "update-pauser-paused" ownerKey.publicKey pauserKey.publicKey
+  newPauser <- allocateParty "update-pauser-paused-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newSignerConfig = SignerKeyConfig with
+        keys = [newPauserKey.publicKey]; threshold = 1
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  _ <- submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0
+    [(0, pauseSig)]
+  let args = UpdatePauserArgs newPauser newSignerConfig
+  sig <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  Some (pausedStateCid, _) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  tree <- submitIntentTree admin relayer pausedStateCid owner args expiresAt 0
+    [(0, sig)]
+  assertRoleRotatedEvent tree "pauser" pauser newPauser
+  Some (_, nextState) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  nextState.paused === True
+  nextState.pauser === newPauser
+  Map.lookup newPauser nextState.authorizedSignerKeys === Some newSignerConfig
+  Map.lookup newPauser nextState.authorizedSignerNonces === Some 0
+  -- Outgoing pauser has no other role, so the signer-key GC drops the key
+  -- entry; the nonce entry is preserved to prevent replay after re-add.
+  Map.lookup pauser nextState.authorizedSignerKeys === None
+  Map.lookup pauser nextState.authorizedSignerNonces === Some 1
+  Map.lookup owner nextState.authorizedSignerNonces === Some 1
+
+test_intent_blocklister_rotation_replaces_role_registers_keys_and_emits_event : Script ()
+test_intent_blocklister_rotation_replaces_role_registers_keys_and_emits_event = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newBlocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-blocklister" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  newBlocklister <- allocateParty "role-rotation-blocklister-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with
+        keys = [newBlocklisterKey.publicKey]
+        threshold = 1
+      args = UpdateBlocklisterArgs newBlocklister config
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree
+    "blocklister" fixture.blocklister newBlocklister
+  Some (stateCid, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.blocklister === newBlocklister
+  Map.lookup newBlocklister state.authorizedSignerKeys === Some config
+  Map.lookup newBlocklister state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.blocklister state.authorizedSignerKeys === None
+  Map.lookup fixture.blocklister state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+
+  let blocklistArgs = BlocklistArgs fixture.unblocklister
+  newBlocklisterSignature <- signIntent
+    fixture.admin newBlocklister newBlocklisterKey.privateKey 0 expiresAt
+    blocklistArgs
+  blocklistedStateCid <- submitIntent
+    fixture.admin fixture.relayer stateCid newBlocklister blocklistArgs expiresAt 0
+    [(0, newBlocklisterSignature)]
+  Some blocklistedState <- queryContractId fixture.admin blocklistedStateCid
+  blocklistedEntries <-
+    queryBlocklistEntries fixture.admin (usdcInstrumentId fixture.admin)
+  Set.member fixture.unblocklister blocklistedEntries === True
+  Map.lookup newBlocklister blocklistedState.authorizedSignerNonces === Some 1
+  oldBlocklisterSignature <- signIntent
+    fixture.admin fixture.blocklister blocklisterKey.privateKey 0 expiresAt
+    (BlocklistArgs fixture.owner)
+  submitIntentMustFail
+    fixture.admin fixture.relayer blocklistedStateCid fixture.blocklister
+    (BlocklistArgs fixture.owner) expiresAt 0 [(0, oldBlocklisterSignature)]
+  Some unchangedState <- queryContractId fixture.admin blocklistedStateCid
+  unchangedEntries <-
+    queryBlocklistEntries fixture.admin (usdcInstrumentId fixture.admin)
+  Set.member fixture.owner unchangedEntries === False
+  Map.lookup fixture.blocklister unchangedState.authorizedSignerKeys === None
+  Map.lookup fixture.blocklister unchangedState.authorizedSignerNonces === Some 0
+
+-- | `updateBlocklister` does not check `paused`. Owner (the outgoing
+-- blocklister) still holds other roles under `createIntentState`, so its
+-- key is preserved; the new blocklister's key + nonce entry is created.
+test_intent_update_blocklister_succeeds_while_paused : Script ()
+test_intent_update_blocklister_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  newBlocklisterKey <- secp256k1generatekeypair
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "update-bl-paused" ownerKey.publicKey pauserKey.publicKey
+  newBlocklister <- allocateParty "update-bl-paused-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newSignerConfig = SignerKeyConfig with
+        keys = [newBlocklisterKey.publicKey]; threshold = 1
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  _ <- submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0
+    [(0, pauseSig)]
+  let args = UpdateBlocklisterArgs newBlocklister newSignerConfig
+  sig <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  Some (pausedStateCid, _) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  tree <- submitIntentTree admin relayer pausedStateCid owner args expiresAt 0
+    [(0, sig)]
+  assertRoleRotatedEvent tree "blocklister" owner newBlocklister
+  Some (_, nextState) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  nextState.paused === True
+  nextState.blocklister === newBlocklister
+  Map.lookup newBlocklister nextState.authorizedSignerKeys === Some newSignerConfig
+  Map.lookup newBlocklister nextState.authorizedSignerNonces === Some 0
+  Map.member owner nextState.authorizedSignerKeys === True
+  Map.lookup owner nextState.authorizedSignerNonces === Some 1
+
+test_intent_role_rotation_succeeds_while_paused : Script ()
+test_intent_role_rotation_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newPauserKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-paused" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  newPauser <- allocateParty "role-rotation-paused-new-pauser"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  pauseSignature <- signIntent
+    fixture.admin fixture.pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.pauser PauseArgs expiresAt 0
+    [(0, pauseSignature)]
+  Some pausedState <- queryContractId fixture.admin pausedStateCid
+  pausedState.paused === True
+  Map.lookup fixture.pauser pausedState.authorizedSignerNonces === Some 1
+
+  let newConfig = SignerKeyConfig with keys = [newPauserKey.publicKey]; threshold = 1
+      args = UpdatePauserArgs newPauser newConfig
+  rotationSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  rotationTree <- submitIntentTree
+    fixture.admin fixture.relayer pausedStateCid fixture.owner args expiresAt 0
+    [(0, rotationSignature)]
+  assertRoleRotatedEvent rotationTree "pauser" fixture.pauser newPauser
+  Some (rotatedStateCid, rotatedState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  rotatedState.paused === True
+  rotatedState.pauser === newPauser
+  Map.lookup newPauser rotatedState.authorizedSignerKeys === Some newConfig
+  Map.lookup newPauser rotatedState.authorizedSignerNonces === Some 0
+  Map.lookup fixture.pauser rotatedState.authorizedSignerKeys === None
+  Map.lookup fixture.pauser rotatedState.authorizedSignerNonces === Some 1
+  Map.lookup fixture.owner rotatedState.authorizedSignerNonces === Some 1
+
+  unpauseSignature <- signIntent
+    fixture.admin newPauser newPauserKey.privateKey 0 expiresAt UnpauseArgs
+  unpausedStateCid <- submitIntent
+    fixture.admin fixture.relayer rotatedStateCid newPauser UnpauseArgs expiresAt 0
+    [(0, unpauseSignature)]
+  Some unpausedState <- queryContractId fixture.admin unpausedStateCid
+  unpausedState.paused === False
+  Map.lookup newPauser unpausedState.authorizedSignerNonces === Some 1
+
+test_intent_role_rotation_to_owner_reuses_signer_config : Script ()
+test_intent_role_rotation_to_owner_reuses_signer_config = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-owner-overlap" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      ownerConfig = SignerKeyConfig with keys = [ownerKey.publicKey]; threshold = 1
+      args = UpdateBlocklisterArgs fixture.owner ownerConfig
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree "blocklister" fixture.blocklister fixture.owner
+  Some (stateCid, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.owner === fixture.owner
+  state.blocklister === fixture.owner
+  Map.lookup fixture.owner state.authorizedSignerKeys === Some ownerConfig
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+  Map.lookup fixture.blocklister state.authorizedSignerKeys === None
+  Map.lookup fixture.blocklister state.authorizedSignerNonces === Some 0
+
+  let blocklistArgs = BlocklistArgs fixture.unblocklister
+  blocklistSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 1 expiresAt blocklistArgs
+  blocklistedStateCid <- submitIntent
+    fixture.admin fixture.relayer stateCid fixture.owner blocklistArgs expiresAt 1
+    [(0, blocklistSignature)]
+  Some blocklistedState <- queryContractId fixture.admin blocklistedStateCid
+  blocklistedEntries <-
+    queryBlocklistEntries fixture.admin (usdcInstrumentId fixture.admin)
+  Set.member fixture.unblocklister blocklistedEntries === True
+  Map.lookup fixture.owner blocklistedState.authorizedSignerNonces === Some 2
+
+test_intent_role_rotation_same_party_updates_keys_and_preserves_nonce : Script ()
+test_intent_role_rotation_same_party_updates_keys_and_preserves_nonce = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  rotatedMasterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-same-party" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  bootstrapController <- allocateParty "role-rotation-same-party-bootstrap-controller"
+  bootstrapMinter <- allocateParty "role-rotation-same-party-bootstrap-minter"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      bootstrapArgs = ConfigureControllerArgs bootstrapController bootstrapMinter
+  bootstrapSignature <- signIntent
+    fixture.admin fixture.masterMinter masterMinterKey.privateKey 0 expiresAt
+    bootstrapArgs
+  seededStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.masterMinter bootstrapArgs
+    expiresAt 0 [(0, bootstrapSignature)]
+  Some seededState <- queryContractId fixture.admin seededStateCid
+  Map.lookup fixture.masterMinter seededState.authorizedSignerNonces === Some 1
+  let originalConfig = SignerKeyConfig with
+        keys = [masterMinterKey.publicKey]
+        threshold = 1
+      sameConfig = originalConfig with
+        keys = map Text.asciiToUpper originalConfig.keys
+      sameArgs = UpdateMasterMinterArgs fixture.masterMinter sameConfig
+  sameSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt sameArgs
+  sameTree <- submitIntentTree
+    fixture.admin fixture.relayer seededStateCid fixture.owner sameArgs
+    expiresAt 0 [(0, sameSignature)]
+  assertRoleRotatedEvent sameTree
+    "masterMinter" fixture.masterMinter fixture.masterMinter
+  Some (sameStateCid, sameState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  sameState.masterMinter === fixture.masterMinter
+  Map.lookup fixture.masterMinter sameState.authorizedSignerKeys === Some originalConfig
+  Map.lookup fixture.masterMinter sameState.authorizedSignerNonces === Some 1
+  Map.lookup fixture.owner sameState.authorizedSignerNonces === Some 1
+
+  let rotatedConfig = SignerKeyConfig with
+        keys = [rotatedMasterMinterKey.publicKey]
+        threshold = 1
+      rotatedArgs = UpdateMasterMinterArgs fixture.masterMinter rotatedConfig
+  rotatedSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 1 expiresAt rotatedArgs
+  rotatedTree <- submitIntentTree
+    fixture.admin fixture.relayer sameStateCid fixture.owner rotatedArgs
+    expiresAt 1 [(0, rotatedSignature)]
+  assertRoleRotatedEvent rotatedTree
+    "masterMinter" fixture.masterMinter fixture.masterMinter
+  Some (rotatedStateCid, rotatedState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  Map.lookup fixture.masterMinter rotatedState.authorizedSignerKeys === Some rotatedConfig
+  Map.lookup fixture.masterMinter rotatedState.authorizedSignerNonces === Some 1
+  Map.lookup fixture.owner rotatedState.authorizedSignerNonces === Some 2
+
+  minterController <- allocateParty "role-rotation-same-party-controller"
+  minter <- allocateParty "role-rotation-same-party-minter"
+  let configureArgs = ConfigureControllerArgs minterController minter
+  staleSignature <- signIntent
+    fixture.admin fixture.masterMinter masterMinterKey.privateKey 1 expiresAt configureArgs
+  submitIntentMustFail
+    fixture.admin fixture.relayer rotatedStateCid fixture.masterMinter configureArgs
+    expiresAt 1 [(0, staleSignature)]
+  freshSignature <- signIntent
+    fixture.admin fixture.masterMinter rotatedMasterMinterKey.privateKey 1
+    expiresAt configureArgs
+  configuredStateCid <- submitIntent
+    fixture.admin fixture.relayer rotatedStateCid fixture.masterMinter configureArgs
+    expiresAt 1 [(0, freshSignature)]
+  Some configuredState <- queryContractId fixture.admin configuredStateCid
+  assertControllerBinding configuredState minterController minter
+  Map.lookup fixture.masterMinter configuredState.authorizedSignerNonces === Some 2
+
+test_intent_role_rotation_readds_collected_party_and_preserves_nonce : Script ()
+test_intent_role_rotation_readds_collected_party_and_preserves_nonce = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  replacementMasterMinterKey <- secp256k1generatekeypair
+  restoredMasterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-readd" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  replacementMasterMinter <- allocateParty "role-rotation-readd-replacement"
+  bootstrapController <- allocateParty "role-rotation-readd-bootstrap-controller"
+  bootstrapMinter <- allocateParty "role-rotation-readd-bootstrap-minter"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      bootstrapArgs = ConfigureControllerArgs bootstrapController bootstrapMinter
+  bootstrapSignature <- signIntent
+    fixture.admin fixture.masterMinter masterMinterKey.privateKey 0 expiresAt
+    bootstrapArgs
+  seededStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.masterMinter bootstrapArgs
+    expiresAt 0 [(0, bootstrapSignature)]
+  Some seededState <- queryContractId fixture.admin seededStateCid
+  Map.lookup fixture.masterMinter seededState.authorizedSignerNonces === Some 1
+  let replacementConfig = SignerKeyConfig with
+        keys = [replacementMasterMinterKey.publicKey]
+        threshold = 1
+      replacementArgs =
+        UpdateMasterMinterArgs replacementMasterMinter replacementConfig
+  replacementSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt replacementArgs
+  replacedStateCid <- submitIntent
+    fixture.admin fixture.relayer seededStateCid fixture.owner replacementArgs
+    expiresAt 0 [(0, replacementSignature)]
+  Some replacedState <- queryContractId fixture.admin replacedStateCid
+  Map.lookup fixture.masterMinter replacedState.authorizedSignerKeys === None
+  Map.lookup fixture.masterMinter replacedState.authorizedSignerNonces === Some 1
+
+  let restoredConfig = SignerKeyConfig with
+        keys = [restoredMasterMinterKey.publicKey]
+        threshold = 1
+      restoredArgs = UpdateMasterMinterArgs fixture.masterMinter restoredConfig
+  restoredSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 1 expiresAt restoredArgs
+  restoredTree <- submitIntentTree
+    fixture.admin fixture.relayer replacedStateCid fixture.owner restoredArgs
+    expiresAt 1 [(0, restoredSignature)]
+  assertRoleRotatedEvent restoredTree
+    "masterMinter" replacementMasterMinter fixture.masterMinter
+  Some (_, restoredState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  restoredState.masterMinter === fixture.masterMinter
+  Map.lookup fixture.masterMinter restoredState.authorizedSignerKeys === Some restoredConfig
+  Map.lookup fixture.masterMinter restoredState.authorizedSignerNonces === Some 1
+  Map.lookup replacementMasterMinter restoredState.authorizedSignerKeys === None
+  Map.lookup replacementMasterMinter restoredState.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner restoredState.authorizedSignerNonces === Some 2
+
+test_intent_role_rotation_rejects_non_owner_and_rolls_back : Script ()
+test_intent_role_rotation_rejects_non_owner_and_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newPauserKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-non-owner" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  newPauser <- allocateParty "role-rotation-non-owner-new-pauser"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [newPauserKey.publicKey]; threshold = 1
+      args = UpdatePauserArgs newPauser config
+  signature <- signIntent
+    fixture.admin fixture.masterMinter masterMinterKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.masterMinter args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  state.pauser === fixture.pauser
+  Map.lookup newPauser state.authorizedSignerKeys === None
+  Map.lookup newPauser state.authorizedSignerNonces === None
+  Map.lookup fixture.masterMinter state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+test_intent_role_rotation_rejects_invalid_config_and_rolls_back : Script ()
+test_intent_role_rotation_rejects_invalid_config_and_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-invalid" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  newPauser <- allocateParty "role-rotation-invalid-new-pauser"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdatePauserArgs newPauser (SignerKeyConfig with keys = []; threshold = 1)
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  state.pauser === fixture.pauser
+  Map.lookup newPauser state.authorizedSignerKeys === None
+  Map.lookup newPauser state.authorizedSignerNonces === None
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+test_intent_role_rotation_missing_emitter_rolls_back : Script ()
+test_intent_role_rotation_missing_emitter_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newBlocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-missing-emitter" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False False
+  newBlocklister <- allocateParty "role-rotation-missing-emitter-new-blocklister"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with keys = [newBlocklisterKey.publicKey]; threshold = 1
+      args = UpdateBlocklisterArgs newBlocklister config
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  state.blocklister === fixture.blocklister
+  Map.lookup newBlocklister state.authorizedSignerKeys === None
+  Map.lookup newBlocklister state.authorizedSignerNonces === None
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+test_intent_role_rotation_keeps_key_for_shared_role_holder : Script ()
+test_intent_role_rotation_keeps_key_for_shared_role_holder = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newMasterMinterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "role-rotation-shared-holder" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    True False True
+  newMasterMinter <- allocateParty "role-rotation-shared-holder-new-master-minter"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newConfig = SignerKeyConfig with
+        keys = [newMasterMinterKey.publicKey]
+        threshold = 1
+      args = UpdateMasterMinterArgs newMasterMinter newConfig
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  stateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin stateCid
+  state.masterMinter === newMasterMinter
+  state.metadataUpdater === fixture.masterMinter
+  Map.lookup fixture.masterMinter state.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys = [masterMinterKey.publicKey]; threshold = 1)
+  Map.lookup fixture.masterMinter state.authorizedSignerNonces === Some 0
+  minterController <- allocateParty "role-rotation-shared-holder-controller"
+  minter <- allocateParty "role-rotation-shared-holder-minter"
+  let configureArgs = ConfigureControllerArgs minterController minter
+  oldMasterMinterSignature <- signIntent
+    fixture.admin fixture.masterMinter masterMinterKey.privateKey 0 expiresAt
+    configureArgs
+  submitIntentMustFail
+    fixture.admin fixture.relayer stateCid fixture.masterMinter configureArgs expiresAt 0
+    [(0, oldMasterMinterSignature)]
+  Some unchangedState <- queryContractId fixture.admin stateCid
+  Map.lookup fixture.masterMinter unchangedState.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys = [masterMinterKey.publicKey]; threshold = 1)
+  Map.lookup fixture.masterMinter unchangedState.authorizedSignerNonces === Some 0
+  Map.lookup minterController unchangedState.minterControllers === None
+
+test_intent_update_metadata_updater_replaces_role_registers_keys_and_emits_event : Script ()
+test_intent_update_metadata_updater_replaces_role_registers_keys_and_emits_event = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  newMetadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-updater-success"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  newMetadataUpdater <- allocateParty "update-metadata-updater-success-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newConfig = SignerKeyConfig with
+        keys = [newMetadataUpdaterKey.publicKey]
+        threshold = 1
+      args = UpdateMetadataUpdaterArgs newMetadataUpdater newConfig
+      metadataArgs = UpdateMetadataArgs "Circle Dollar" "USDC2" "USD2"
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree
+    "metadataUpdater" fixture.metadataUpdater newMetadataUpdater
+  Some (stateCid, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.metadataUpdater === newMetadataUpdater
+  -- The new party's keys are registered.
+  Map.lookup newMetadataUpdater state.authorizedSignerKeys === Some newConfig
+  Map.lookup newMetadataUpdater state.authorizedSignerNonces === Some 0
+  -- The old party's keys are deleted; nonce history is preserved.
+  Map.lookup fixture.metadataUpdater state.authorizedSignerKeys === None
+  Map.lookup fixture.metadataUpdater state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+  -- The new metadata updater can update metadata.
+  newSignature <- signIntent
+    fixture.admin newMetadataUpdater newMetadataUpdaterKey.privateKey 0 expiresAt
+    metadataArgs
+  updatedStateCid <- submitIntent
+    fixture.admin fixture.relayer stateCid newMetadataUpdater metadataArgs
+    expiresAt 0 [(0, newSignature)]
+  Some updatedState <- queryContractId fixture.admin updatedStateCid
+  TextMap.lookup "name" updatedState.metadata.values === Some "Circle Dollar"
+  -- The old metadata updater cannot update metadata.
+  oldSignature <- signIntent
+    fixture.admin fixture.metadataUpdater metadataUpdaterKey.privateKey 0 expiresAt
+    metadataArgs
+  submitIntentMustFail
+    fixture.admin fixture.relayer updatedStateCid fixture.metadataUpdater
+    metadataArgs expiresAt 0 [(0, oldSignature)]
+
+test_intent_update_metadata_updater_rejects_invalid_config_and_rolls_back : Script ()
+test_intent_update_metadata_updater_rejects_invalid_config_and_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-updater-invalid"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  newMetadataUpdater <- allocateParty "update-metadata-updater-invalid-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateMetadataUpdaterArgs newMetadataUpdater
+        (SignerKeyConfig with keys = []; threshold = 1)
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  state.metadataUpdater === fixture.metadataUpdater
+  Map.lookup newMetadataUpdater state.authorizedSignerKeys === None
+  Map.lookup newMetadataUpdater state.authorizedSignerNonces === None
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+test_intent_update_metadata_updater_missing_emitter_rolls_back : Script ()
+test_intent_update_metadata_updater_missing_emitter_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  newMetadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-updater-missing-emitter"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    False
+  newMetadataUpdater <- allocateParty "update-metadata-updater-missing-emitter-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with
+        keys = [newMetadataUpdaterKey.publicKey]
+        threshold = 1
+      args = UpdateMetadataUpdaterArgs newMetadataUpdater config
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  state.metadataUpdater === fixture.metadataUpdater
+  Map.lookup newMetadataUpdater state.authorizedSignerKeys === None
+  Map.lookup newMetadataUpdater state.authorizedSignerNonces === None
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+test_intent_update_metadata_updater_keeps_key_when_party_still_assigned_to_another_role : Script ()
+test_intent_update_metadata_updater_keeps_key_when_party_still_assigned_to_another_role = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  newMetadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-metadata-updater-shared" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey blocklisterKey.publicKey
+    True True True
+  newMetadataUpdater <- allocateParty "update-metadata-updater-shared-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newConfig = SignerKeyConfig with
+        keys = [newMetadataUpdaterKey.publicKey]
+        threshold = 1
+      args = UpdateMetadataUpdaterArgs newMetadataUpdater newConfig
+      metadataArgs = UpdateMetadataArgs "Circle Dollar" "USDC" "USD"
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  stateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin stateCid
+  state.metadataUpdater === newMetadataUpdater
+  -- Outgoing party still holds masterMinter, so key GC must not fire.
+  state.masterMinter === fixture.masterMinter
+  Map.lookup fixture.masterMinter state.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys = [masterMinterKey.publicKey]; threshold = 1)
+  Map.lookup fixture.masterMinter state.authorizedSignerNonces === Some 0
+  Map.lookup newMetadataUpdater state.authorizedSignerKeys === Some newConfig
+  -- Keys remain, but metadata-updater authority does not.
+  oldMetadataSignature <- signIntent
+    fixture.admin fixture.masterMinter masterMinterKey.privateKey 0 expiresAt
+    metadataArgs
+  submitIntentMustFail
+    fixture.admin fixture.relayer stateCid fixture.masterMinter
+    metadataArgs expiresAt 0 [(0, oldMetadataSignature)]
+  -- The outgoing party can still act as master minter.
+  minterController <- allocateParty "update-metadata-updater-shared-controller"
+  minter <- allocateParty "update-metadata-updater-shared-minter"
+  let configureArgs = ConfigureControllerArgs minterController minter
+  configureSignature <- signIntent
+    fixture.admin fixture.masterMinter masterMinterKey.privateKey 0 expiresAt
+    configureArgs
+  configuredStateCid <- submitIntent
+    fixture.admin fixture.relayer stateCid fixture.masterMinter configureArgs
+    expiresAt 0 [(0, configureSignature)]
+  Some configuredState <- queryContractId fixture.admin configuredStateCid
+  Map.lookup minterController configuredState.minterControllers === Some minter
+
+test_intent_update_metadata_updater_preserves_nonce_when_registering_existing_party : Script ()
+test_intent_update_metadata_updater_preserves_nonce_when_registering_existing_party = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  rotatedKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-metadata-updater-upsert" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey blocklisterKey.publicKey
+    False True True
+  minterController <- allocateParty "update-metadata-updater-upsert-controller"
+  minter <- allocateParty "update-metadata-updater-upsert-minter"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      rotatedConfig = SignerKeyConfig with
+        keys = [rotatedKey.publicKey]
+        threshold = 1
+      configureArgs = ConfigureControllerArgs minterController minter
+      args = UpdateMetadataUpdaterArgs fixture.masterMinter rotatedConfig
+  configureSignature <- signIntent
+    fixture.admin fixture.masterMinter masterMinterKey.privateKey 0 expiresAt
+    configureArgs
+  configuredStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.masterMinter
+    configureArgs expiresAt 0 [(0, configureSignature)]
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  stateCid <- submitIntent
+    fixture.admin fixture.relayer configuredStateCid fixture.owner args
+    expiresAt 0 [(0, signature)]
+  Some state <- queryContractId fixture.admin stateCid
+  state.metadataUpdater === fixture.masterMinter
+  state.masterMinter === fixture.masterMinter
+  Map.lookup fixture.masterMinter state.authorizedSignerKeys === Some rotatedConfig
+  Map.lookup fixture.masterMinter state.authorizedSignerNonces === Some 1
+
+test_intent_update_metadata_updater_identical_config_still_rotates : Script ()
+test_intent_update_metadata_updater_identical_config_still_rotates = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-metadata-updater-identical" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey blocklisterKey.publicKey
+    False True True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      existingConfig = SignerKeyConfig with
+        keys = [masterMinterKey.publicKey]
+        threshold = 1
+      args = UpdateMetadataUpdaterArgs fixture.masterMinter existingConfig
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree
+    "metadataUpdater" fixture.metadataUpdater fixture.masterMinter
+  Some (_, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.metadataUpdater === fixture.masterMinter
+  Map.lookup fixture.masterMinter state.authorizedSignerKeys === Some existingConfig
+  Map.lookup fixture.masterMinter state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+
+test_intent_update_metadata_updater_rejects_non_owner : Script ()
+test_intent_update_metadata_updater_rejects_non_owner = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  newMetadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-updater-non-owner"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  newMetadataUpdater <- allocateParty "update-metadata-updater-non-owner-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateMetadataUpdaterArgs newMetadataUpdater
+        (SignerKeyConfig with keys = [newMetadataUpdaterKey.publicKey]; threshold = 1)
+  signature <- signIntent
+    fixture.admin fixture.metadataUpdater metadataUpdaterKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.metadataUpdater args
+    expiresAt 0 [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  state.metadataUpdater === fixture.metadataUpdater
+  assertStateNonce state fixture.metadataUpdater 0
+  assertStateNonce state fixture.owner 0
+
+test_intent_update_metadata_updater_to_same_party_emits_event : Script ()
+test_intent_update_metadata_updater_to_same_party_emits_event = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-updater-same-party"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      existingConfig = SignerKeyConfig with
+        keys = [metadataUpdaterKey.publicKey]
+        threshold = 1
+      args = UpdateMetadataUpdaterArgs fixture.metadataUpdater existingConfig
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree
+    "metadataUpdater" fixture.metadataUpdater fixture.metadataUpdater
+  Some (_, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.metadataUpdater === fixture.metadataUpdater
+  Map.lookup fixture.metadataUpdater state.authorizedSignerKeys === Some existingConfig
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+
+-- | `updateMetadataUpdater` does not check `paused`. Owner (the outgoing
+-- metadataUpdater) still holds other roles, so its key is preserved.
+test_intent_update_metadata_updater_succeeds_while_paused : Script ()
+test_intent_update_metadata_updater_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  newMetadataUpdaterKey <- secp256k1generatekeypair
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "update-mu-paused" ownerKey.publicKey pauserKey.publicKey
+  newMetadataUpdater <- allocateParty "update-mu-paused-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newSignerConfig = SignerKeyConfig with
+        keys = [newMetadataUpdaterKey.publicKey]; threshold = 1
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  _ <- submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0
+    [(0, pauseSig)]
+  let args = UpdateMetadataUpdaterArgs newMetadataUpdater newSignerConfig
+  sig <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  Some (pausedStateCid, _) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  tree <- submitIntentTree admin relayer pausedStateCid owner args expiresAt 0
+    [(0, sig)]
+  assertRoleRotatedEvent tree "metadataUpdater" owner newMetadataUpdater
+  Some (_, nextState) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  nextState.paused === True
+  nextState.metadataUpdater === newMetadataUpdater
+  Map.lookup newMetadataUpdater nextState.authorizedSignerKeys === Some newSignerConfig
+  Map.lookup newMetadataUpdater nextState.authorizedSignerNonces === Some 0
+  Map.member owner nextState.authorizedSignerKeys === True
+  Map.lookup owner nextState.authorizedSignerNonces === Some 1
+
+test_intent_update_unblocklister_replaces_role_registers_keys_and_emits_event : Script ()
+test_intent_update_unblocklister_replaces_role_registers_keys_and_emits_event = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newUnblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-unblocklister" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  newUnblocklister <- allocateParty "update-unblocklister-new"
+  target <- allocateParty "update-unblocklister-target"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newConfig = SignerKeyConfig with
+        keys = [newUnblocklisterKey.publicKey]
+        threshold = 1
+      args = UpdateUnblocklisterArgs newUnblocklister newConfig
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree
+    "unblocklister" fixture.unblocklister newUnblocklister
+  Some (stateCid, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.unblocklister === newUnblocklister
+  -- Incoming party's keys are registered.
+  Map.lookup newUnblocklister state.authorizedSignerKeys === Some newConfig
+  Map.lookup newUnblocklister state.authorizedSignerNonces === Some 0
+  -- Outgoing party's keys are deleted.
+  Map.lookup fixture.unblocklister state.authorizedSignerKeys === None
+  Map.lookup fixture.unblocklister state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+  newUnblocklisterSignature <- signIntent
+    fixture.admin newUnblocklister newUnblocklisterKey.privateKey 0 expiresAt
+    (UnblocklistArgs target)
+  -- The new unblocklister can unblocklist.
+  unblockedStateCid <- submitIntent
+    fixture.admin fixture.relayer stateCid newUnblocklister
+    (UnblocklistArgs target) expiresAt 0 [(0, newUnblocklisterSignature)]
+  oldUnblocklisterSignature <- signIntent
+    fixture.admin fixture.unblocklister unblocklisterKey.privateKey 0 expiresAt
+    (UnblocklistArgs target)
+  -- The old unblocklister cannot unblocklist.
+  submitIntentMustFail
+    fixture.admin fixture.relayer unblockedStateCid fixture.unblocklister
+    (UnblocklistArgs target) expiresAt 0 [(0, oldUnblocklisterSignature)]
+
+test_intent_update_unblocklister_rejects_invalid_config_and_rolls_back : Script ()
+test_intent_update_unblocklister_rejects_invalid_config_and_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-unblocklister-invalid" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  newUnblocklister <- allocateParty "update-unblocklister-invalid-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateUnblocklisterArgs newUnblocklister
+        (SignerKeyConfig with keys = []; threshold = 1)
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  state.unblocklister === fixture.unblocklister
+  Map.lookup newUnblocklister state.authorizedSignerKeys === None
+  Map.lookup newUnblocklister state.authorizedSignerNonces === None
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+test_intent_update_unblocklister_missing_emitter_rolls_back : Script ()
+test_intent_update_unblocklister_missing_emitter_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  newUnblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-unblocklister-missing-emitter" ownerKey.publicKey
+    masterMinterKey.publicKey pauserKey.publicKey blocklisterKey.publicKey
+    unblocklisterKey.publicKey False False False
+  newUnblocklister <- allocateParty "update-unblocklister-missing-emitter-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      config = SignerKeyConfig with
+        keys = [newUnblocklisterKey.publicKey]
+        threshold = 1
+      args = UpdateUnblocklisterArgs newUnblocklister config
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  state.unblocklister === fixture.unblocklister
+  Map.lookup newUnblocklister state.authorizedSignerKeys === None
+  Map.lookup newUnblocklister state.authorizedSignerNonces === None
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+test_intent_update_unblocklister_keeps_key_when_party_still_assigned_to_another_role : Script ()
+test_intent_update_unblocklister_keeps_key_when_party_still_assigned_to_another_role = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  sharedKey <- secp256k1generatekeypair
+  newUnblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-unblocklister-shared" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey sharedKey.publicKey sharedKey.publicKey
+    False True True
+  newUnblocklister <- allocateParty "update-unblocklister-shared-new"
+  target <- allocateParty "update-unblocklister-shared-target"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newConfig = SignerKeyConfig with
+        keys = [newUnblocklisterKey.publicKey]
+        threshold = 1
+      args = UpdateUnblocklisterArgs newUnblocklister newConfig
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  stateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  Some state <- queryContractId fixture.admin stateCid
+  state.unblocklister === newUnblocklister
+  -- Outgoing party still holds blocklister, so key GC must not fire.
+  state.blocklister === fixture.unblocklister
+  Map.lookup fixture.unblocklister state.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys = [sharedKey.publicKey]; threshold = 1)
+  Map.lookup fixture.unblocklister state.authorizedSignerNonces === Some 0
+  Map.lookup newUnblocklister state.authorizedSignerKeys === Some newConfig
+  -- Keys remain, but unblocklist authority does not: the roles are independent.
+  oldUnblocklistSignature <- signIntent
+    fixture.admin fixture.unblocklister sharedKey.privateKey 0 expiresAt
+    (UnblocklistArgs target)
+  submitIntentMustFail
+    fixture.admin fixture.relayer stateCid fixture.unblocklister
+    (UnblocklistArgs target) expiresAt 0 [(0, oldUnblocklistSignature)]
+  blocklistSignature <- signIntent
+    fixture.admin fixture.blocklister sharedKey.privateKey 0 expiresAt
+    (BlocklistArgs target)
+  blocklistedStateCid <- submitIntent
+    fixture.admin fixture.relayer stateCid fixture.blocklister
+    (BlocklistArgs target) expiresAt 0 [(0, blocklistSignature)]
+  _blocklistedState <- queryContractId fixture.admin blocklistedStateCid
+  entries <-
+    queryBlocklistEntries fixture.admin (usdcInstrumentId fixture.admin)
+  Set.member target entries === True
+
+test_intent_update_unblocklister_preserves_nonce_when_registering_existing_party : Script ()
+test_intent_update_unblocklister_preserves_nonce_when_registering_existing_party = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  rotatedKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-unblocklister-upsert" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  target <- allocateParty "update-unblocklister-upsert-target"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      rotatedConfig = SignerKeyConfig with
+        keys = [rotatedKey.publicKey]
+        threshold = 1
+      args = UpdateUnblocklisterArgs fixture.blocklister rotatedConfig
+  blocklistSignature <- signIntent
+    fixture.admin fixture.blocklister blocklisterKey.privateKey 0 expiresAt
+    (BlocklistArgs target)
+  blocklistedStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.blocklister
+    (BlocklistArgs target) expiresAt 0 [(0, blocklistSignature)]
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  stateCid <- submitIntent
+    fixture.admin fixture.relayer blocklistedStateCid fixture.owner args
+    expiresAt 0 [(0, signature)]
+  Some state <- queryContractId fixture.admin stateCid
+  state.unblocklister === fixture.blocklister
+  state.blocklister === fixture.blocklister
+  Map.lookup fixture.blocklister state.authorizedSignerKeys === Some rotatedConfig
+  Map.lookup fixture.blocklister state.authorizedSignerNonces === Some 1
+  Map.lookup fixture.unblocklister state.authorizedSignerKeys === None
+  Map.lookup fixture.unblocklister state.authorizedSignerNonces === Some 0
+
+test_intent_update_unblocklister_identical_config_still_rotates : Script ()
+test_intent_update_unblocklister_identical_config_still_rotates = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  fixture <- createRoleRotationFixture
+    "update-unblocklister-identical" ownerKey.publicKey masterMinterKey.publicKey
+    pauserKey.publicKey blocklisterKey.publicKey unblocklisterKey.publicKey
+    False False True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      existingConfig = SignerKeyConfig with
+        keys = [blocklisterKey.publicKey]
+        threshold = 1
+      args = UpdateUnblocklisterArgs fixture.blocklister existingConfig
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+    [(0, signature)]
+  assertRoleRotatedEvent tree
+    "unblocklister" fixture.unblocklister fixture.blocklister
+  Some (_, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  state.unblocklister === fixture.blocklister
+  Map.lookup fixture.blocklister state.authorizedSignerKeys === Some existingConfig
+  Map.lookup fixture.blocklister state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+
+test_intent_update_unblocklister_rejects_non_owner : Script ()
+test_intent_update_unblocklister_rejects_non_owner = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  newUnblocklisterKey <- secp256k1generatekeypair
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "update-unblocklister-non-owner"
+      ownerKey.publicKey pauserKey.publicKey
+  newUnblocklister <- allocateParty "update-unblocklister-non-owner-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateUnblocklisterArgs newUnblocklister
+        (SignerKeyConfig with keys = [newUnblocklisterKey.publicKey]; threshold = 1)
+  signature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    admin relayer stateCid pauser args expiresAt 0 [(0, signature)]
+  Some state <- queryContractId admin stateCid
+  state.unblocklister === owner
+  assertNonce admin stateCid pauser 0
+
+-- | `updateUnblocklister` does not check `paused`. Owner (the outgoing
+-- unblocklister) still holds other roles, so its key is preserved.
+test_intent_update_unblocklister_succeeds_while_paused : Script ()
+test_intent_update_unblocklister_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  newUnblocklisterKey <- secp256k1generatekeypair
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "update-ubl-paused" ownerKey.publicKey pauserKey.publicKey
+  newUnblocklister <- allocateParty "update-ubl-paused-new"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      newSignerConfig = SignerKeyConfig with
+        keys = [newUnblocklisterKey.publicKey]; threshold = 1
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  _ <- submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0
+    [(0, pauseSig)]
+  let args = UpdateUnblocklisterArgs newUnblocklister newSignerConfig
+  sig <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  Some (pausedStateCid, _) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  tree <- submitIntentTree admin relayer pausedStateCid owner args expiresAt 0
+    [(0, sig)]
+  assertRoleRotatedEvent tree "unblocklister" owner newUnblocklister
+  Some (_, nextState) <-
+    queryByKey @CircleStablecoinState admin (usdcInstrumentId admin)
+  nextState.paused === True
+  nextState.unblocklister === newUnblocklister
+  Map.lookup newUnblocklister nextState.authorizedSignerKeys === Some newSignerConfig
+  Map.lookup newUnblocklister nextState.authorizedSignerNonces === Some 0
+  Map.member owner nextState.authorizedSignerKeys === True
+  Map.lookup owner nextState.authorizedSignerNonces === Some 1

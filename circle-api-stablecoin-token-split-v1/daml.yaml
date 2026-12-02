@@ -1,0 +1,48 @@
+# Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Frozen at 0.1.0 and at the package id in PACKAGE_ID.
+#
+# Daml interfaces cannot be upgraded. An interface instance is keyed by the
+# interface's package id, so moving this id makes every implementing template
+# look as though it dropped the instance, and the upgrade is rejected.
+#
+# So: do not bump this version, and do not change the line count of the notice
+# above. Daml-LF records source line positions, so the notice has to stay at
+# exactly ten lines to keep `module` on line 22 and the id unchanged; rewording
+# within those ten lines is free. To change the interface itself, ship
+# circle-api-stablecoin-token-split-v2 alongside this package.
+#
+# scripts/verify-interface-package-id.sh enforces both.
+name: circle-api-stablecoin-token-split-v1
+source: daml
+version: 0.1.0
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../dars/vendor/splice-api-token-metadata-v1-1.0.0.dar
+  - ../dars/vendor/splice-api-token-holding-v2-1.0.0.dar
+build-options:
+  # Public API package: targets the same LF version as the CIP-0112 API DARs so
+  # integrators on 2.1 can compile against it. Implementors may be newer.
+  - --target=2.1
+  - --ghc-option=-Wunused-top-binds
+  - --ghc-option=-Wunused-matches
+  - --ghc-option=-Wmissing-signatures
+  - --ghc-option=-Werror
+components:
+  - oci://europe-docker.pkg.dev/da-images/public/components/damlc:3.5.2@sha256:41603cd5f75a51cd7e41b7116f148a4be8f88257f939a685adc0a09e1e01450f

@@ -1,0 +1,963 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Holding and preapproval tests.
+module Circle.Stablecoin.Test.Holdings where
+
+import DA.Action (void)
+import DA.Assert ((===))
+import DA.Set qualified as Set
+import DA.TextMap qualified as TextMap
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Holding.Preapproval
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Instrument.TotalSupply
+import Circle.Stablecoin.Instrument.TransferEventEmitter
+import Circle.Stablecoin.Test.Common
+  ( bootstrapState
+  , createMonitoredTransferEventEmitter
+  , pauseInstrument
+  , submitMustFailAuthorization
+  , submitMustFailWithMessage
+  , usdcInstrumentId
+  , usdcMetadata
+  )
+import Circle.Stablecoin.Test.TransferFactory.Common
+  ( assertAllowanceAndSupply
+  , assertHoldingsChange
+  , assertSupply
+  , assertSupplyMatchesHoldings
+  , bootstrapMint
+  , holdingsChangeEvents
+  , mintHoldingsChange
+  , mintTransfer
+  , regularTransfer
+  , requireDisclosure
+  )
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.TokenStandard.Utils (basicAccount)
+
+-- | Submitters for a preapproval create: the acting party plus the factory
+-- and issuer-state disclosures the choice now needs.
+creatorSubmitters : Party -> Disclosure -> Disclosure -> SubmitOptions
+creatorSubmitters party factoryDisclosure stateDisclosure =
+  actAs party <> disclose factoryDisclosure <> disclose stateDisclosure
+
+-- | Submitters for exercising `Preapproval_Transfer` outside the transfer
+-- factory: the sender plus the admin, which the choice also requires.
+directTransferSubmitters : Party -> Party -> SubmitOptions
+directTransferSubmitters admin sender = actAs admin <> actAs sender
+
+-- | Submitters for the sender alone, with disclosures of the preapproval,
+-- issuer state, blocklist, and event emitter the choice reads, so that the
+-- only thing a sender-only submit lacks is the admin's authority.
+senderOnlySubmitters :
+  Party ->
+  Party ->
+  HoldingV2.InstrumentId ->
+  ContractId CircleStablecoinHoldingPreapproval ->
+  Script SubmitOptions
+senderOnlySubmitters admin sender instrumentId preapprovalCid = do
+  preapprovalDisclosure <- requireDisclosure admin preapprovalCid
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState admin instrumentId
+  Some (blocklistCid, _) <- queryByKey @CircleStablecoinBlocklist admin instrumentId
+  Some (emitterCid, _) <-
+    queryByKey @CircleStablecoinTransferEventEmitter admin instrumentId
+  stateDisclosure <- requireDisclosure admin stateCid
+  blocklistDisclosure <- requireDisclosure admin blocklistCid
+  emitterDisclosure <- requireDisclosure admin emitterCid
+  pure
+    ( actAs sender
+        <> disclose preapprovalDisclosure
+        <> disclose stateDisclosure
+        <> disclose blocklistDisclosure
+        <> disclose emitterDisclosure
+    )
+
+-- | A live instrument with an event emitter and a supply record, a
+-- preapproval for `receiver`, and one `sender` holding of `amount` that the
+-- supply accounts for. Returns the instrument, state, preapproval, and
+-- holding.
+setupDirectTransfer :
+  Party ->
+  Party ->
+  Party ->
+  Decimal ->
+  Set.Set Party ->
+  Script
+    ( HoldingV2.InstrumentId
+    , ContractId CircleStablecoinState
+    , ContractId CircleStablecoinHoldingPreapproval
+    , ContractId CircleStablecoinHolding
+    )
+setupDirectTransfer admin sender receiver amount blocklist = do
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId False blocklist
+  _ <- createMonitoredTransferEventEmitter admin instrumentId
+  _ <- submit admin $ createCmd CircleStablecoinTotalSupply with
+    instrumentId
+    amount
+    supplyMonitors = []
+  preapprovalCid <- submit (actAs admin <> actAs receiver) $
+    createCmd CircleStablecoinHoldingPreapproval with instrumentId; receiver
+  holdingCid <- submit (actAs admin <> actAs sender) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount sender
+      amount
+      lock = None
+  pure (instrumentId, stateCid, preapprovalCid, holdingCid)
+
+-- | Holdings require both signatories and expose the expected CIP-0112 view.
+test_holding_authority_and_view : Script ()
+test_holding_authority_and_view = script do
+  admin <- allocateParty "holding-admin"
+  holder <- allocateParty "holding-holder"
+  let instrumentId = usdcInstrumentId admin
+  let holding = CircleStablecoinHolding with
+        instrumentId
+        account = basicAccount holder
+        amount = 100.0
+        lock = None
+  holdingCid <- submit (actAs admin <> actAs holder) $ createCmd holding
+  [(interfaceCid, Some holdingView)] <- queryInterface @HoldingV2.Holding holder
+  interfaceCid === toInterfaceContractId @HoldingV2.Holding holdingCid
+  holdingView === HoldingV2.HoldingView with
+    account = basicAccount holder
+    instrumentId
+    amount = 100.0
+    lock = None
+    meta = usdcMetadata
+  submitMustFail admin $ createCmd holding
+  submitMustFail holder $ createCmd holding
+
+-- | The holding invariant rejects zero and negative balances.
+test_holding_positive_amount : Script ()
+test_holding_positive_amount = script do
+  admin <- allocateParty "holding-positive-admin"
+  holder <- allocateParty "holding-positive-holder"
+  let instrumentId = usdcInstrumentId admin
+  submitMustFail (actAs admin <> actAs holder) $ createCmd CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount holder
+    amount = 0.0
+    lock = None
+  submitMustFail (actAs admin <> actAs holder) $ createCmd CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount holder
+    amount = -1.0
+    lock = None
+
+-- | The admin cannot own a holding. Such a holding would have the admin as
+-- its only signatory, letting the admin create a balance unilaterally.
+test_holding_rejects_admin_owner : Script ()
+test_holding_rejects_admin_owner = script do
+  admin <- allocateParty "holding-admin-owner-admin"
+  let instrumentId = usdcInstrumentId admin
+  submitMustFailWithMessage "Template precondition violated" (actAs admin) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount admin
+      amount = 100.0
+      lock = None
+  [] <- query @CircleStablecoinHolding admin
+  pure ()
+
+-- | Reusing one preapproval settles repeated sender-funded transfers into
+-- holdings with the CIP-0112 interface view, returning change each time.
+test_preapproval_factory_and_nonconsuming_choice : Script ()
+test_preapproval_factory_and_nonconsuming_choice = script do
+  admin <- allocateParty "preapproval-admin"
+  sender <- allocateParty "preapproval-sender"
+  receiver <- allocateParty "preapproval-receiver"
+  attacker <- allocateParty "preapproval-attacker"
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId False Set.empty
+  _ <- createMonitoredTransferEventEmitter admin instrumentId
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  let correlationArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = Metadata with
+          values = TextMap.singleton "circle-command-id" "test-command-id"
+  factoryCid <- submit admin $ createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  createResult <- submit
+    (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = correlationArgs
+  let preapprovalCid = createResult.preapprovalCid
+  Some preapproval <- queryContractId receiver preapprovalCid
+  preapproval.receiver === receiver
+  preapproval.instrumentId === instrumentId
+  inputCid <- submit (actAs admin <> actAs sender) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount sender
+      amount = 40.0
+      lock = None
+  let submitters = directTransferSubmitters admin sender
+  now <- getTime
+  transferResult1 <- submit submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 25.0 now [inputCid]
+      extraArgs = correlationArgs
+  None <- queryContractId sender inputCid
+  [changeCid1] <- pure transferResult1.senderChangeCids
+  Some change1 <- queryContractId sender changeCid1
+  change1.amount === 15.0
+  let holdingCid1 = transferResult1.holdingCid
+  Some holding1 <- queryContractId receiver holdingCid1
+  holding1 === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount receiver
+    amount = 25.0
+    lock = None
+  [(interfaceCid1, Some holdingView1)] <- queryInterface @HoldingV2.Holding receiver
+  interfaceCid1 === toInterfaceContractId @HoldingV2.Holding holdingCid1
+  holdingView1 === HoldingV2.HoldingView with
+    account = basicAccount receiver
+    instrumentId
+    amount = 25.0
+    lock = None
+    meta = usdcMetadata
+  Some _ <- queryContractId receiver preapprovalCid
+  transferResult2 <- submit submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 10.0 now [changeCid1]
+      extraArgs = correlationArgs
+  let holdingCid2 = transferResult2.holdingCid
+  Some holding2 <- queryContractId receiver holdingCid2
+  holding2.amount === 10.0
+  holding2.account === basicAccount receiver
+  [changeCid2] <- pure transferResult2.senderChangeCids
+  Some change2 <- queryContractId sender changeCid2
+  change2.amount === 5.0
+  Some _ <- queryContractId receiver preapprovalCid
+  -- Unauthorized receivers still fail when given the factory disclosure
+  -- required for external-controller submissions.
+  submitMustFail
+    (creatorSubmitters attacker factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = correlationArgs
+
+-- | Correlation metadata round-trips through each preapproval exercise event.
+test_preapproval_correlation_roundtrip : Script ()
+test_preapproval_correlation_roundtrip = script do
+  admin <- allocateParty "correlation-admin"
+  sender <- allocateParty "correlation-sender"
+  receiver <- allocateParty "correlation-receiver"
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId False Set.empty
+  _ <- createMonitoredTransferEventEmitter admin instrumentId
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  let commandMeta commandId = Metadata with
+        values = TextMap.singleton "circle-command-id" commandId
+  factoryCid <- submit admin $ createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  TransactionTree [ExercisedEvent createEvent] <-
+    submitTree
+      (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+      exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+        receiver
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = commandMeta "create-command-id"
+  Some createArg <- pure
+    (fromAnyChoice @CircleStablecoinPreapprovalFactory
+      @PreapprovalFactory_CreatePreapproval createEvent.argument)
+  createArg.extraArgs.meta === commandMeta "create-command-id"
+
+  Some (preapprovalCid, _) <-
+    queryByKey @CircleStablecoinHoldingPreapproval receiver (instrumentId, receiver)
+  inputCid <- submit (actAs admin <> actAs sender) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount sender
+      amount = 25.0
+      lock = None
+  let submitters = directTransferSubmitters admin sender
+  now <- getTime
+  TransactionTree [ExercisedEvent transferEvent] <- submitTree submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 25.0 now [inputCid]
+      extraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = commandMeta "transfer-command-id"
+  Some transferArg <- pure
+    (fromAnyChoice @CircleStablecoinHoldingPreapproval
+      @Preapproval_Transfer transferEvent.argument)
+  transferArg.extraArgs.meta === commandMeta "transfer-command-id"
+
+  TransactionTree [ExercisedEvent revokeEvent] <-
+    submitTree (actAs receiver <> disclose stateDisclosure) $
+      exerciseCmd preapprovalCid Preapproval_Revoke with
+        extraArgs = ExtraArgs with
+          context = emptyChoiceContext
+          meta = commandMeta "revoke-command-id"
+  Some revokeArg <- pure
+    (fromAnyChoice @CircleStablecoinHoldingPreapproval
+      @Preapproval_Revoke revokeEvent.argument)
+  revokeArg.extraArgs.meta === commandMeta "revoke-command-id"
+
+-- | Receiver revokes their own preapproval unilaterally: the contract is
+-- archived, a subsequent Preapproval_Transfer fails because the CID is gone,
+-- and the receiver can create a fresh preapproval afterward under a new CID.
+test_preapproval_revoke_archives_and_enables_recreate : Script ()
+test_preapproval_revoke_archives_and_enables_recreate = script do
+  admin <- allocateParty "preapproval-revoke-admin"
+  sender <- allocateParty "preapproval-revoke-sender"
+  receiver <- allocateParty "preapproval-revoke-receiver"
+  let instrumentId = usdcInstrumentId admin
+      emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  stateCid <- bootstrapState admin instrumentId False Set.empty
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  factoryCid <- submit admin $
+    createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  createResult <- submit
+    (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = emptyExtraArgs
+  let preapprovalCid = createResult.preapprovalCid
+  Some _ <- queryContractId receiver preapprovalCid
+  void $ submit (actAs receiver <> disclose stateDisclosure) $
+    exerciseCmd preapprovalCid Preapproval_Revoke with
+      extraArgs = emptyExtraArgs
+  -- Preapproval is archived; the CID no longer resolves.
+  None <- queryContractId receiver preapprovalCid
+  -- A subsequent transfer against the archived CID fails. The sender and the
+  -- admin both submit, so the only thing missing is the contract itself.
+  _ <- createMonitoredTransferEventEmitter admin instrumentId
+  inputCid <- submit (actAs admin <> actAs sender) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount sender
+      amount = 1.0
+      lock = None
+  now <- getTime
+  submitMustFailWithMessage "Could not find contract" (actAs admin <> actAs sender) $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 1.0 now [inputCid]
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  -- Receiver can create a fresh preapproval; the new CID is distinct.
+  freshCreateResult <- submit
+    (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = emptyExtraArgs
+  let freshPreapprovalCid = freshCreateResult.preapprovalCid
+  Some fresh <- queryContractId receiver freshPreapprovalCid
+  fresh.receiver === receiver
+  fresh.instrumentId === instrumentId
+  (freshPreapprovalCid /= preapprovalCid) === True
+
+-- | A second create for the same receiver returns the existing preapproval
+-- rather than adding a duplicate. Best-effort: concurrent creates can still
+-- both see no existing contract and both create.
+test_preapproval_create_returns_existing : Script ()
+test_preapproval_create_returns_existing = script do
+  admin <- allocateParty "preapproval-idempotent-admin"
+  receiver <- allocateParty "preapproval-idempotent-receiver"
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId False Set.empty
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  factoryCid <- submit admin $
+    createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  let createPreapproval = submit
+        (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+        exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+          receiver
+          extraArgs = emptyExtraArgs
+  firstResult <- createPreapproval
+  let firstCid = firstResult.preapprovalCid
+  -- The repeat exercises the choice but runs no `create`, so downstream
+  -- consumers watching for a CreatedEvent see nothing on a retry.
+  (secondResult, tree) <- submitResultAndTree
+    (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = emptyExtraArgs
+  let secondCid = secondResult.preapprovalCid
+  secondCid === firstCid
+  case tree of
+    TransactionTree [ExercisedEvent ev] -> length ev.childEvents === 0
+    _ -> assertFail "expected a single exercised event with no children"
+  -- Exactly one preapproval exists for the receiver.
+  [(onlyCid, _)] <- query @CircleStablecoinHoldingPreapproval receiver
+  onlyCid === firstCid
+  -- A revoke leaves none, so the next create makes a genuinely new one.
+  void $ submit (actAs receiver <> disclose stateDisclosure) $
+    exerciseCmd firstCid Preapproval_Revoke with extraArgs = emptyExtraArgs
+  thirdResult <- createPreapproval
+  let thirdCid = thirdResult.preapprovalCid
+  (thirdCid /= firstCid) === True
+
+-- | The pause check runs before the duplicate lookup, so an existing
+-- preapproval does not let a paused create through.
+test_preapproval_create_rejects_when_paused_with_existing : Script ()
+test_preapproval_create_rejects_when_paused_with_existing = script do
+  admin <- allocateParty "preapproval-paused-existing-admin"
+  receiver <- allocateParty "preapproval-paused-existing-receiver"
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId False Set.empty
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  factoryCid <- submit admin $
+    createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  _ <- submit
+    (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = emptyExtraArgs
+  pausedStateCid <- pauseInstrument admin stateCid
+  Some pausedDisclosure <- queryDisclosure admin pausedStateCid
+  submitMustFailWithMessage "instrument is paused"
+    (creatorSubmitters receiver factoryDisclosure pausedDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = emptyExtraArgs
+
+-- | Creating a preapproval is rejected while the instrument is paused.
+test_preapproval_create_rejects_when_paused : Script ()
+test_preapproval_create_rejects_when_paused = script do
+  admin <- allocateParty "preapproval-create-paused-admin"
+  receiver <- allocateParty "preapproval-create-paused-receiver"
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId True Set.empty
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  factoryCid <- submit admin $
+    createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  submitMustFailWithMessage
+    "instrument is paused"
+    (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = emptyExtraArgs
+  [] <- query @CircleStablecoinHoldingPreapproval receiver
+  pure ()
+
+-- | The admin cannot create a preapproval for itself: it cannot own a
+-- holding, so nothing could ever be delivered through it.
+test_preapproval_create_rejects_admin_receiver : Script ()
+test_preapproval_create_rejects_admin_receiver = script do
+  admin <- allocateParty "preapproval-create-admin-admin"
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId False Set.empty
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  factoryCid <- submit admin $
+    createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  submitMustFailWithMessage
+    "preapproval receiver cannot be the instrument admin"
+    (creatorSubmitters admin factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver = admin
+      extraArgs = emptyExtraArgs
+  [] <- query @CircleStablecoinHoldingPreapproval admin
+  pure ()
+
+-- | `Preapproval_Transfer` fails closed when the instrument is paused.
+test_preapproval_transfer_rejects_when_paused : Script ()
+test_preapproval_transfer_rejects_when_paused = script do
+  admin <- allocateParty "preapproval-paused-admin"
+  sender <- allocateParty "preapproval-paused-sender"
+  receiver <- allocateParty "preapproval-paused-receiver"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (instrumentId, stateCid, preapprovalCid, inputCid) <-
+    setupDirectTransfer admin sender receiver 10.0 Set.empty
+  -- Consent is recorded while live, then the instrument is paused.
+  _ <- pauseInstrument admin stateCid
+  let submitters = directTransferSubmitters admin sender
+  now <- getTime
+  submitMustFailWithMessage "instrument is paused" submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 10.0 now [inputCid]
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId receiver preapprovalCid
+  Some _ <- queryContractId sender inputCid
+  [] <- query @CircleStablecoinHolding receiver
+  pure ()
+
+-- | `Preapproval_Transfer` fails closed when the receiver is blocklisted.
+test_preapproval_transfer_rejects_blocklisted_receiver : Script ()
+test_preapproval_transfer_rejects_blocklisted_receiver = script do
+  admin <- allocateParty "preapproval-blk-admin"
+  sender <- allocateParty "preapproval-blk-sender"
+  receiver <- allocateParty "preapproval-blk-receiver"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (instrumentId, _, preapprovalCid, inputCid) <-
+    setupDirectTransfer admin sender receiver 10.0 (Set.singleton receiver)
+  let submitters = directTransferSubmitters admin sender
+  now <- getTime
+  submitMustFailWithMessage "is blocklisted" submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 10.0 now [inputCid]
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId receiver preapprovalCid
+  Some _ <- queryContractId sender inputCid
+  [] <- query @CircleStablecoinHolding receiver
+  pure ()
+
+-- | `Preapproval_Transfer` fails closed when the sender is blocklisted.
+test_preapproval_transfer_rejects_blocklisted_sender : Script ()
+test_preapproval_transfer_rejects_blocklisted_sender = script do
+  admin <- allocateParty "preapproval-blk-sender-admin"
+  sender <- allocateParty "preapproval-blk-sender-sender"
+  receiver <- allocateParty "preapproval-blk-sender-receiver"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (instrumentId, _, preapprovalCid, inputCid) <-
+    setupDirectTransfer admin sender receiver 10.0 (Set.singleton sender)
+  let submitters = directTransferSubmitters admin sender
+  now <- getTime
+  submitMustFailWithMessage "is blocklisted" submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 10.0 now [inputCid]
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  [] <- query @CircleStablecoinHolding receiver
+  pure ()
+
+-- | Exercised outside the transfer factory by the sender and the admin, the
+-- choice still archives the sender's inputs, returns change, logs both
+-- sides, and leaves supply untouched.
+test_preapproval_transfer_outside_factory : Script ()
+test_preapproval_transfer_outside_factory = script do
+  admin <- allocateParty "preapproval-direct-admin"
+  sender <- allocateParty "preapproval-direct-sender"
+  receiver <- allocateParty "preapproval-direct-receiver"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (instrumentId, _, preapprovalCid, inputCid) <-
+    setupDirectTransfer admin sender receiver 40.0 Set.empty
+  let submitters = directTransferSubmitters admin sender
+  now <- getTime
+  (result, tree) <- submitResultAndTree submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 25.0 now [inputCid]
+      extraArgs = emptyExtraArgs
+  None <- queryContractId sender inputCid
+  Some received <- queryContractId receiver result.holdingCid
+  received.account === basicAccount receiver
+  received.amount === 25.0
+  [changeCid] <- pure result.senderChangeCids
+  Some change <- queryContractId sender changeCid
+  change.amount === 15.0
+  [senderChange, receiverChange] <- pure (holdingsChangeEvents tree)
+  senderChange.inputHoldingCids === [toInterfaceContractId inputCid]
+  senderChange.outputHoldingCids === [toInterfaceContractId changeCid]
+  receiverChange.inputHoldingCids === []
+  receiverChange.outputHoldingCids === [toInterfaceContractId result.holdingCid]
+  assertSupply admin 40.0
+  assertSupplyMatchesHoldings admin
+
+-- | A sender alone cannot bypass the transfer factory: the choice also
+-- needs the admin, so a direct transfer always carries the factory's
+-- CIP-0112 exercise. The sender has every disclosure, so the only thing
+-- missing is the admin's authority.
+test_preapproval_transfer_rejects_sender_alone : Script ()
+test_preapproval_transfer_rejects_sender_alone = script do
+  admin <- allocateParty "preapproval-sender-alone-admin"
+  sender <- allocateParty "preapproval-sender-alone-sender"
+  receiver <- allocateParty "preapproval-sender-alone-receiver"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (instrumentId, _, preapprovalCid, inputCid) <-
+    setupDirectTransfer admin sender receiver 10.0 Set.empty
+  submitters <- senderOnlySubmitters admin sender instrumentId preapprovalCid
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 10.0 now [inputCid]
+  submitMustFailAuthorization submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  [] <- query @CircleStablecoinHolding receiver
+  -- The same transfer goes through once the admin also authorizes it.
+  _ <- submit (directTransferSubmitters admin sender) $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer
+      extraArgs = emptyExtraArgs
+  [(_, received)] <- query @CircleStablecoinHolding receiver
+  received.amount === 10.0
+
+-- | The admin alone cannot use a preapproval to create value: it cannot act
+-- for any other sender, and as its own sender it has nothing to spend. That
+-- it owns no holdings at all is `test_holding_rejects_admin_owner`.
+test_preapproval_transfer_rejects_admin_alone : Script ()
+test_preapproval_transfer_rejects_admin_alone = script do
+  admin <- allocateParty "preapproval-admin-alone-admin"
+  sender <- allocateParty "preapproval-admin-alone-sender"
+  receiver <- allocateParty "preapproval-admin-alone-receiver"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (instrumentId, _, preapprovalCid, senderHoldingCid) <-
+    setupDirectTransfer admin sender receiver 10.0 Set.empty
+  receiverHoldingCid <- submit (actAs admin <> actAs receiver) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount receiver
+      amount = 5.0
+      lock = None
+  now <- getTime
+  -- With no inputs there is nothing to debit.
+  submitMustFailWithMessage "transfer inputs are required" (actAs admin) $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer admin receiver instrumentId 10.0 now []
+      extraArgs = emptyExtraArgs
+  -- Another party's holding is not the admin's to spend.
+  submitMustFailWithMessage "transfer input holdings must belong to the sender"
+    (actAs admin) $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer admin receiver instrumentId 5.0 now [receiverHoldingCid]
+      extraArgs = emptyExtraArgs
+  -- Naming the real sender needs the sender's authority.
+  submitMustFailAuthorization (actAs admin) $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer sender receiver instrumentId 10.0 now [senderHoldingCid]
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender senderHoldingCid
+  [(_, onlyReceiverHolding)] <- query @CircleStablecoinHolding receiver
+  onlyReceiverHolding.amount === 5.0
+  pure ()
+
+-- | Called outside the transfer factory, the preapproval still applies the
+-- factory's transfer checks: matching receiver and instrument, a positive
+-- amount, deadlines, and no reserved account metadata.
+test_preapproval_transfer_checks_transfer_shape : Script ()
+test_preapproval_transfer_checks_transfer_shape = script do
+  admin <- allocateParty "preapproval-shape-admin"
+  sender <- allocateParty "preapproval-shape-sender"
+  receiver <- allocateParty "preapproval-shape-receiver"
+  other <- allocateParty "preapproval-shape-other"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (instrumentId, _, preapprovalCid, inputCid) <-
+    setupDirectTransfer admin sender receiver 10.0 Set.empty
+  let submitters = directTransferSubmitters admin sender
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 10.0 now [inputCid]
+  submitMustFailWithMessage "transfer receiver does not match preapproval" submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = transfer with receiver = basicAccount other
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer instrument does not match preapproval" submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = transfer with instrumentId = (instrumentId with id = "EURC")
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer amount must be positive" submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = transfer with amount = 0.0
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer.executeBefore" submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = transfer with executeBefore = now
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer is invalid" submitters $
+    exerciseCmd preapprovalCid Preapproval_Transfer with
+      transfer = transfer with
+        meta = Metadata with
+          values = TextMap.singleton "cip-112/sender.id" "acct-1"
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  [] <- query @CircleStablecoinHolding receiver
+  pure ()
+
+-- | Exercised directly, `Preapproval_Mint` creates the holding and logs its
+-- mint event but leaves the allowance and supply untouched: the factory's
+-- mint does those beside it, and admin and minter could equally skip them by
+-- creating a minter-owned holding.
+test_preapproval_mint_direct_skips_allowance_and_supply : Script ()
+test_preapproval_mint_direct_skips_allowance_and_supply = script do
+  admin <- allocateParty "preapproval-mint-admin"
+  minter <- allocateParty "preapproval-mint-minter"
+  recipient <- allocateParty "preapproval-mint-recipient"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (_, _, _, _, (_, preapprovalCid, _)) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  now <- getTime
+  (result, tree) <- submitResultAndTree (actAs admin <> actAs minter) $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = mintTransfer (usdcInstrumentId admin) recipient now
+      extraArgs = emptyExtraArgs
+  Some minted <- queryContractId recipient result.holdingCid
+  minted.account === basicAccount recipient
+  minted.amount === 10.0
+  assertHoldingsChange tree
+    (mintHoldingsChange
+      admin minter recipient [toInterfaceContractId result.holdingCid] 10.0 usdcMetadata)
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | `Preapproval_Mint` rejects a minter that is not in
+-- `CircleStablecoinState.enabledMinters`, so the admin cannot mint with an
+-- arbitrary co-controller.
+test_preapproval_mint_requires_enabled_minter : Script ()
+test_preapproval_mint_requires_enabled_minter = script do
+  admin <- allocateParty "preapproval-mint-enabled-admin"
+  minter <- allocateParty "preapproval-mint-enabled-minter"
+  recipient <- allocateParty "preapproval-mint-enabled-recipient"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (_, _, _, _, (_, preapprovalCid, _)) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty Set.empty
+  now <- getTime
+  submitMustFailWithMessage "minter is not a registered minter"
+    (actAs admin <> actAs minter) $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = mintTransfer (usdcInstrumentId admin) recipient now
+      extraArgs = emptyExtraArgs
+  [] <- query @CircleStablecoinHolding recipient
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Called outside the transfer factory, `Preapproval_Mint` applies the
+-- factory's mint checks: the mint account as sender, no inputs, matching
+-- receiver and instrument, a positive amount, deadlines, and no reserved
+-- account metadata.
+test_preapproval_mint_checks_transfer_shape : Script ()
+test_preapproval_mint_checks_transfer_shape = script do
+  admin <- allocateParty "preapproval-mint-shape-admin"
+  minter <- allocateParty "preapproval-mint-shape-minter"
+  recipient <- allocateParty "preapproval-mint-shape-recipient"
+  other <- allocateParty "preapproval-mint-shape-other"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+      instrumentId = usdcInstrumentId admin
+  (_, _, _, _, (_, preapprovalCid, _)) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  minterHoldingCid <- submit (actAs admin <> actAs minter) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount minter
+      amount = 10.0
+      lock = None
+  let submitters = actAs admin <> actAs minter
+  now <- getTime
+  let transfer = mintTransfer instrumentId recipient now
+  submitMustFailWithMessage "mint transfer sender must be the mint account" submitters $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = transfer with sender = basicAccount minter
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "mint transfer must not consume holdings" submitters $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = transfer with
+        inputHoldingCids = [toInterfaceContractId minterHoldingCid]
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer receiver does not match preapproval" submitters $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = transfer with receiver = basicAccount other
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer instrument does not match preapproval" submitters $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = transfer with instrumentId = (instrumentId with id = "EURC")
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer amount must be positive" submitters $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = transfer with amount = 0.0
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer.executeBefore" submitters $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = transfer with executeBefore = now
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "transfer is invalid" submitters $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = transfer with
+        meta = Metadata with
+          values = TextMap.singleton "cip-112/receiver.id" "acct-1"
+      extraArgs = emptyExtraArgs
+  [] <- query @CircleStablecoinHolding recipient
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | Exercised directly, `Preapproval_Mint` fails closed when the instrument
+-- is paused, as the factory's mint does.
+test_preapproval_mint_rejects_when_paused : Script ()
+test_preapproval_mint_rejects_when_paused = script do
+  admin <- allocateParty "preapproval-mint-paused-admin"
+  minter <- allocateParty "preapproval-mint-paused-minter"
+  recipient <- allocateParty "preapproval-mint-paused-recipient"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (_, _, _, _, (_, preapprovalCid, _)) <-
+    bootstrapMint admin minter recipient 100.0 True Set.empty (Set.singleton minter)
+  now <- getTime
+  submitMustFailWithMessage "instrument is paused" (actAs admin <> actAs minter) $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer = mintTransfer (usdcInstrumentId admin) recipient now
+      extraArgs = emptyExtraArgs
+  [] <- query @CircleStablecoinHolding recipient
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | The admin alone cannot mint through a preapproval: naming a real minter
+-- needs that minter's authority, and naming itself is rejected outright.
+test_preapproval_mint_rejects_admin_alone : Script ()
+test_preapproval_mint_rejects_admin_alone = script do
+  admin <- allocateParty "preapproval-mint-alone-admin"
+  minter <- allocateParty "preapproval-mint-alone-minter"
+  recipient <- allocateParty "preapproval-mint-alone-recipient"
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  (_, _, _, _, (_, preapprovalCid, _)) <-
+    bootstrapMint admin minter recipient 100.0 False Set.empty (Set.singleton minter)
+  now <- getTime
+  let transfer = mintTransfer (usdcInstrumentId admin) recipient now
+  submitMustFailAuthorization (actAs admin) $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter
+      transfer
+      extraArgs = emptyExtraArgs
+  submitMustFailWithMessage "minter cannot be the instrument admin" (actAs admin) $
+    exerciseCmd preapprovalCid Preapproval_Mint with
+      minter = admin
+      transfer
+      extraArgs = emptyExtraArgs
+  [] <- query @CircleStablecoinHolding recipient
+  assertAllowanceAndSupply admin minter 100.0 0.0
+
+-- | `Preapproval_Revoke` fails closed when the instrument is paused. The
+-- preapproval is signed by the admin, so archiving it via revoke would
+-- let a receiver mutate admin-signed state while the instrument is
+-- paused.
+test_preapproval_revoke_rejects_when_paused : Script ()
+test_preapproval_revoke_rejects_when_paused = script do
+  admin <- allocateParty "preapproval-revoke-paused-admin"
+  receiver <- allocateParty "preapproval-revoke-paused-receiver"
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId False Set.empty
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  factoryCid <- submit admin $
+    createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  createResult <- submit
+    (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = emptyExtraArgs
+  let preapprovalCid = createResult.preapprovalCid
+  pausedStateCid <- pauseInstrument admin stateCid
+  Some pausedDisclosure <- queryDisclosure admin pausedStateCid
+  submitMustFailWithMessage "instrument is paused"
+    (actAs receiver <> disclose pausedDisclosure) $
+    exerciseCmd preapprovalCid Preapproval_Revoke with
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId receiver preapprovalCid
+  pure ()
+
+-- | Admin cannot revoke a preapproval alone: only the receiver is the choice
+-- controller. The preapproval stays active.
+test_preapproval_revoke_rejects_admin : Script ()
+test_preapproval_revoke_rejects_admin = script do
+  admin <- allocateParty "preapproval-revoke-admin-only-admin"
+  receiver <- allocateParty "preapproval-revoke-admin-only-receiver"
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId False Set.empty
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  let emptyExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = emptyMetadata
+  factoryCid <- submit admin $
+    createCmd CircleStablecoinPreapprovalFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  createResult <- submit
+    (creatorSubmitters receiver factoryDisclosure stateDisclosure) $
+    exerciseCmd factoryCid PreapprovalFactory_CreatePreapproval with
+      receiver
+      extraArgs = emptyExtraArgs
+  let preapprovalCid = createResult.preapprovalCid
+  submitMustFail admin $
+    exerciseCmd preapprovalCid Preapproval_Revoke with
+      extraArgs = emptyExtraArgs
+  -- Preapproval is still active after the rejected admin attempt.
+  Some _ <- queryContractId receiver preapprovalCid
+  pure ()
+
+-- | Non-basic accounts (custody or otherwise) are rejected at create time.
+test_holding_rejects_non_basic_account : Script ()
+test_holding_rejects_non_basic_account = script do
+  admin <- allocateParty "holding-custody-admin"
+  owner <- allocateParty "holding-custody-owner"
+  provider <- allocateParty "holding-custody-provider"
+  let instrumentId = usdcInstrumentId admin
+      custodyAccount = HoldingV2.Account with
+        owner = Some owner
+        provider = Some provider
+        id = "acct-1"
+      accountWithNonEmptyId = HoldingV2.Account with
+        owner = Some owner
+        provider = None
+        id = "acct-1"
+  submitMustFail (actAs admin <> actAs owner <> actAs provider) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = custodyAccount
+      amount = 100.0
+      lock = None
+  submitMustFail (actAs admin <> actAs owner) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = accountWithNonEmptyId
+      amount = 100.0
+      lock = None

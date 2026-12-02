@@ -1,0 +1,1747 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Shared fixtures and helpers for the intent-dispatch test modules.
+module Circle.Stablecoin.Test.Intent.Common where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.Optional (mapOptional)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.AdminEventEmitter
+import Circle.Stablecoin.Common.IntentEncoding
+import Circle.Stablecoin.Instrument.MinterState (CircleStablecoinMinterState(..))
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Instrument.TotalSupply (CircleStablecoinTotalSupply(..))
+import Circle.Stablecoin.Instrument.TransferEventEmitter (CircleStablecoinTransferEventEmitter(..))
+import Circle.Stablecoin.Test.Common (
+    bootstrapEmptyBlocklist,
+    emptyExtraArgs,
+    submitMustFailWithMessage,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Circle.Stablecoin.Common.Types
+import Splice.Api.Token.MetadataV1 (ExtraArgs, Metadata(..))
+
+data MinterIntentFixture = MinterIntentFixture with
+  admin : Party
+  relayer : Party
+  masterMinter : Party
+  minterController : Party
+  minter : Party
+  otherController : Party
+  otherMinter : Party
+  stateCid : ContractId CircleStablecoinState
+  emitterCid : Optional (ContractId CircleStablecoinAdminEventEmitter)
+
+data MinterIntentFixtureConfig = MinterIntentFixtureConfig with
+  fixturePaused : Bool
+  includeEmitter : Bool
+  minterEnabled : Bool
+    -- ^ Seeds `enabledMinters` with the mapped minter. Defaults to `False`,
+    -- matching the fixture, which creates no `CircleStablecoinMinterState`.
+    -- Set `True` alongside `createMinterStateForFixture`.
+
+defaultMinterIntentFixtureConfig : MinterIntentFixtureConfig
+defaultMinterIntentFixtureConfig = MinterIntentFixtureConfig with
+  fixturePaused = False
+  includeEmitter = True
+  minterEnabled = False
+
+data OwnershipIntentFixture = OwnershipIntentFixture with
+  ownershipAdmin : Party
+  ownershipRelayer : Party
+  ownershipOwner : Party
+  ownershipStateCid : ContractId CircleStablecoinState
+
+data OwnershipControllerIntentFixture = OwnershipControllerIntentFixture with
+  overlapAdmin : Party
+  overlapRelayer : Party
+  overlapOwner : Party
+  overlapMasterMinter : Party
+  overlapController : Party
+  overlapMinter : Party
+  overlapStateCid : ContractId CircleStablecoinState
+
+data SignerKeyIntentFixture = SignerKeyIntentFixture with
+  admin : Party
+  relayer : Party
+  owner : Party
+  target : Party
+  stateCid : ContractId CircleStablecoinState
+
+data RoleRotationFixture = RoleRotationFixture with
+  admin : Party
+  relayer : Party
+  owner : Party
+  masterMinter : Party
+  blocklister : Party
+  pauser : Party
+  unblocklister : Party
+  metadataUpdater : Party
+  stateCid : ContractId CircleStablecoinState
+
+data MetadataIntentFixture = MetadataIntentFixture with
+  admin : Party
+  relayer : Party
+  owner : Party
+  metadataUpdater : Party
+  stateCid : ContractId CircleStablecoinState
+  emitterCid : Optional (ContractId CircleStablecoinAdminEventEmitter)
+  initialMetadata : Metadata
+
+data MonitorsIntentFixture = MonitorsIntentFixture with
+  admin : Party
+  relayer : Party
+  owner : Party
+  incomingMonitor : Party
+  stateCid : ContractId CircleStablecoinState
+  emitterCid : Optional (ContractId CircleStablecoinAdminEventEmitter)
+  supplyCid : ContractId CircleStablecoinTotalSupply
+  transferEmitterCid : ContractId CircleStablecoinTransferEventEmitter
+
+submitPayloadMustFail :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinState ->
+  BytesHex ->
+  [(Int, SignatureHex)] ->
+  Script ()
+submitPayloadMustFail admin relayer stateCid payload signatures =
+  submitMustFail (actAs relayer <> readAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_ExerciseChoiceFromIntent with
+      relayer
+      payload
+      signatures
+      extraArgs = emptyExtraArgs
+
+-- | `submitPayloadMustFail` that also pins the reason, for tests that turn on
+-- which check a raw payload stops at.
+submitPayloadMustFailWithMessage :
+  Text ->
+  Party ->
+  Party ->
+  ContractId CircleStablecoinState ->
+  BytesHex ->
+  [(Int, SignatureHex)] ->
+  Script ()
+submitPayloadMustFailWithMessage
+    needle admin relayer stateCid payload signatures =
+  submitMustFailWithMessage needle (actAs relayer <> readAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_ExerciseChoiceFromIntent with
+      relayer
+      payload
+      signatures
+      extraArgs = emptyExtraArgs
+
+-- | Builds the envelope the choice signs over, for the USDC instrument.
+mkSignedIntent : Party -> Party -> Int -> Time -> IntentArgs -> SignedIntent
+mkSignedIntent admin actor nonce expiresAt args = SignedIntent with
+  instrumentAdmin = (usdcInstrumentId admin).admin
+  instrumentId = (usdcInstrumentId admin).id
+  actor
+  nonce
+  expiresAt
+  args
+
+-- | Signs an intent envelope on behalf of an actor.
+--
+--   * `admin` — the instrument admin party (used to build the envelope).
+--   * `actor` — the party whose signature is being produced.
+--   * `privateKey` — actor's secp256k1 private key.
+--   * `nonce` — the actor's expected nonce at signing time.
+--   * `expiresAt` — signer-chosen deadline.
+--   * `args` — the intent variant being signed.
+--
+-- Returns the actor's pre-authorized secp256k1 signature over the envelope's digest.
+signIntent :
+  Party -> Party -> Text -> Int -> Time -> IntentArgs -> Script SignatureHex
+signIntent admin actor privateKey nonce expiresAt args =
+  secp256k1signWithEcdsaOnly
+    privateKey
+    (intentSigningDigest (mkSignedIntent admin actor nonce expiresAt args))
+
+createMinterIntentFixture :
+  Text ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  MinterIntentFixtureConfig ->
+  Script MinterIntentFixture
+createMinterIntentFixture
+    prefix
+    controllerPublicKey
+    masterMinterPublicKey
+    config =
+  script do
+    admin <- allocateParty (prefix <> "-admin")
+    relayer <- allocateParty (prefix <> "-relayer")
+    owner <- allocateParty (prefix <> "-owner")
+    masterMinter <- allocateParty (prefix <> "-master-minter")
+    minterController <- allocateParty (prefix <> "-controller")
+    minter <- allocateParty (prefix <> "-minter")
+    otherController <- allocateParty (prefix <> "-other-controller")
+    otherMinter <- allocateParty (prefix <> "-other-minter")
+    let instrumentId = usdcInstrumentId admin
+        controllerSignerConfig = SignerKeyConfig with
+          keys = [controllerPublicKey]
+          threshold = 1
+        masterMinterSignerConfig = SignerKeyConfig with
+          keys = [masterMinterPublicKey]
+          threshold = 1
+    stateCid <- submit admin $ createCmd CircleStablecoinState with
+      instrumentId
+      owner
+      masterMinter
+      blocklister = owner
+      unblocklister = owner
+      pauser = owner
+      metadataUpdater = owner
+      enabledMinters =
+        if config.minterEnabled then Set.singleton minter else Set.empty
+      minterControllers = Map.fromList
+        [(minterController, minter), (otherController, otherMinter)]
+      paused = config.fixturePaused
+      metadata = usdcMetadata
+      authorizedSignerKeys = Map.fromList
+        [ (minterController, controllerSignerConfig)
+        , (otherController, controllerSignerConfig)
+        , (masterMinter, masterMinterSignerConfig)
+        ]
+      authorizedSignerNonces = Map.fromList
+        [ (minterController, 0)
+        , (otherController, 0)
+        , (masterMinter, 0)
+        ]
+      allowedRelayers = Set.singleton relayer
+      pendingOwnerTransfer = None
+    _ <- bootstrapEmptyBlocklist admin instrumentId
+    emitterCid <- if config.includeEmitter
+      then do
+        cid <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+          instrumentId
+          blocklistMonitors = []
+          pauseMonitors = []
+          keyRotationMonitors = []
+          mintConfigMonitors = []
+        pure (Some cid)
+      else pure None
+    pure MinterIntentFixture with
+      admin = admin
+      relayer = relayer
+      masterMinter = masterMinter
+      minterController = minterController
+      minter = minter
+      otherController = otherController
+      otherMinter = otherMinter
+      stateCid = stateCid
+      emitterCid = emitterCid
+
+createMetadataIntentFixture :
+  Text ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  Bool ->
+  Script MetadataIntentFixture
+createMetadataIntentFixture
+    prefix
+    ownerPublicKey
+    metadataUpdaterPublicKey
+    includeEmitter =
+  script do
+    admin <- allocateParty (prefix <> "-admin")
+    relayer <- allocateParty (prefix <> "-relayer")
+    owner <- allocateParty (prefix <> "-owner")
+    metadataUpdater <- allocateParty (prefix <> "-metadata-updater")
+    let instrumentId = usdcInstrumentId admin
+        ownerSignerConfig = SignerKeyConfig with
+          keys = [ownerPublicKey]
+          threshold = 1
+        metadataUpdaterSignerConfig = SignerKeyConfig with
+          keys = [metadataUpdaterPublicKey]
+          threshold = 1
+        initialMetadata = Metadata with
+          values = TextMap.fromList
+            [ ("name", "USD Coin")
+            , ("symbol", "USDC")
+            , ("currency", "USD")
+            , ("decimals", "6")
+            , ("circle.com/classification", "stablecoin")
+            ]
+    stateCid <- submit admin $ createCmd CircleStablecoinState with
+      instrumentId
+      owner
+      masterMinter = owner
+      blocklister = owner
+      unblocklister = owner
+      pauser = owner
+      metadataUpdater
+      enabledMinters = Set.empty
+      minterControllers = Map.empty
+      paused = False
+      metadata = initialMetadata
+      authorizedSignerKeys = Map.fromList
+        [ (owner, ownerSignerConfig)
+        , (metadataUpdater, metadataUpdaterSignerConfig)
+        ]
+      authorizedSignerNonces = Map.fromList [(owner, 0), (metadataUpdater, 0)]
+      allowedRelayers = Set.singleton relayer
+      pendingOwnerTransfer = None
+    _ <- bootstrapEmptyBlocklist admin instrumentId
+    emitterCid <- if includeEmitter
+      then do
+        cid <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+          instrumentId
+          blocklistMonitors = []
+          pauseMonitors = []
+          keyRotationMonitors = []
+          mintConfigMonitors = []
+        pure (Some cid)
+      else pure None
+    pure MetadataIntentFixture with
+      admin
+      relayer
+      owner
+      metadataUpdater
+      stateCid
+      emitterCid
+      initialMetadata
+
+createMonitorsIntentFixture :
+  Text ->
+  PublicKeyHex ->
+  Bool ->
+  Script MonitorsIntentFixture
+createMonitorsIntentFixture prefix ownerPublicKey includeEmitter =
+  script do
+    admin <- allocateParty (prefix <> "-admin")
+    relayer <- allocateParty (prefix <> "-relayer")
+    owner <- allocateParty (prefix <> "-owner")
+    incomingMonitor <- allocateParty (prefix <> "-incoming")
+    let instrumentId = usdcInstrumentId admin
+        ownerSignerConfig = SignerKeyConfig with
+          keys = [ownerPublicKey]
+          threshold = 1
+    stateCid <- submit admin $ createCmd CircleStablecoinState with
+      instrumentId
+      owner
+      masterMinter = owner
+      blocklister = owner
+      unblocklister = owner
+      pauser = owner
+      metadataUpdater = owner
+      enabledMinters = Set.empty
+      minterControllers = Map.empty
+      paused = False
+      metadata = usdcMetadata
+      authorizedSignerKeys = Map.singleton owner ownerSignerConfig
+      authorizedSignerNonces = Map.singleton owner 0
+      allowedRelayers = Set.singleton relayer
+      pendingOwnerTransfer = None
+    _ <- bootstrapEmptyBlocklist admin instrumentId
+    emitterCid <- if includeEmitter
+      then do
+        cid <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+          instrumentId
+          blocklistMonitors = []
+          pauseMonitors = []
+          keyRotationMonitors = []
+          mintConfigMonitors = []
+        pure (Some cid)
+      else pure None
+    supplyCid <- submit admin $ createCmd CircleStablecoinTotalSupply with
+      instrumentId
+      amount = 10.0
+      supplyMonitors = []
+    transferEmitterCid <- submit admin $
+      createCmd CircleStablecoinTransferEventEmitter with
+        instrumentId
+        movementMonitors = []
+    pure MonitorsIntentFixture with
+      admin
+      relayer
+      owner
+      incomingMonitor
+      stateCid
+      emitterCid
+      supplyCid
+      transferEmitterCid
+
+submitMonitorsUpdateTree :
+  MonitorsIntentFixture ->
+  Text ->
+  Int ->
+  IntentArgs ->
+  Script TransactionTree
+submitMonitorsUpdateTree fixture privateKey nonce args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin fixture.owner privateKey nonce expiresAt args
+  submitIntentTree
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    fixture.owner
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+submitMonitorsUpdateMustFail :
+  MonitorsIntentFixture ->
+  Text ->
+  IntentArgs ->
+  Script ()
+submitMonitorsUpdateMustFail fixture privateKey args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin fixture.owner privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    fixture.owner
+    args
+    expiresAt
+    0
+    [(0, signature)]
+
+assertMonitorsSourceUnchanged : MonitorsIntentFixture -> Script ()
+assertMonitorsSourceUnchanged fixture = script do
+  Some sourceState <- queryContractId fixture.admin fixture.stateCid
+  assertStateNonce sourceState fixture.owner 0
+  Some (currentStateCid, _) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  currentStateCid === fixture.stateCid
+  case fixture.emitterCid of
+    Some originalEmitterCid -> do
+      Some originalEmitter <- queryContractId fixture.admin originalEmitterCid
+      originalEmitter.blocklistMonitors === []
+      originalEmitter.pauseMonitors === []
+      originalEmitter.keyRotationMonitors === []
+      originalEmitter.mintConfigMonitors === []
+    None -> do
+      emitters <- queryAllByKey @CircleStablecoinAdminEventEmitter
+        fixture.admin (usdcInstrumentId fixture.admin)
+      emitters === []
+  supplies <- queryAllByKey @CircleStablecoinTotalSupply
+    fixture.admin (usdcInstrumentId fixture.admin)
+  map fst supplies `elem` [[], [fixture.supplyCid]] === True
+  forA_ supplies $ \(_, supply) -> supply.supplyMonitors === []
+  transferEmitters <- queryAllByKey @CircleStablecoinTransferEventEmitter
+    fixture.admin (usdcInstrumentId fixture.admin)
+  map fst transferEmitters `elem` [[], [fixture.transferEmitterCid]] === True
+  forA_ transferEmitters $ \(_, emitter) -> emitter.movementMonitors === []
+
+submitMetadataUpdateTree :
+  MetadataIntentFixture ->
+  Party ->
+  Text ->
+  IntentArgs ->
+  Script TransactionTree
+submitMetadataUpdateTree fixture actor privateKey args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin actor privateKey 0 expiresAt args
+  submitIntentTree
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    actor
+    args
+    expiresAt
+    0
+    [(0, signature)]
+
+submitMetadataUpdateMustFail :
+  MetadataIntentFixture ->
+  Party ->
+  Text ->
+  IntentArgs ->
+  Script ()
+submitMetadataUpdateMustFail fixture actor privateKey args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin actor privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    actor
+    args
+    expiresAt
+    0
+    [(0, signature)]
+
+assertMetadataIntentSourceUnchanged : MetadataIntentFixture -> Script ()
+assertMetadataIntentSourceUnchanged fixture = script do
+  Some sourceState <- queryContractId fixture.admin fixture.stateCid
+  sourceState.metadata === fixture.initialMetadata
+  assertStateNonce sourceState fixture.owner 0
+  assertStateNonce sourceState fixture.metadataUpdater 0
+  Some (currentStateCid, currentState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  currentStateCid === fixture.stateCid
+  currentState.metadata === fixture.initialMetadata
+
+submitConfigureController :
+  MinterIntentFixture ->
+  Party ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  Script (ContractId CircleStablecoinState)
+submitConfigureController
+    fixture minterController minter privateKey stateCid nonce = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureControllerArgs minterController minter
+  signature <- signIntent
+    fixture.admin
+    fixture.masterMinter
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntent
+    fixture.admin
+    fixture.relayer
+    stateCid
+    fixture.masterMinter
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+submitConfigureControllerMustFail :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  IntentArgs ->
+  Script ()
+submitConfigureControllerMustFail
+    fixture actor privateKey stateCid nonce args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin
+    actor
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntentMustFail
+    fixture.admin
+    fixture.relayer
+    stateCid
+    actor
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+assertConfigureControllerRejected :
+  MinterIntentFixture ->
+  Party ->
+  Party ->
+  Int ->
+  Script ()
+assertConfigureControllerRejected fixture actor expectedMinter expectedNonce = script do
+  Some originalState <- queryContractId fixture.admin fixture.stateCid
+  assertControllerBinding
+    originalState fixture.minterController expectedMinter
+  assertControllerBinding
+    originalState fixture.otherController fixture.otherMinter
+  assertStateNonce originalState actor expectedNonce
+
+submitRemoveController :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  Script (ContractId CircleStablecoinState)
+submitRemoveController fixture target privateKey stateCid nonce = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = RemoveControllerArgs target
+  signature <- signIntent
+    fixture.admin
+    fixture.masterMinter
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntent
+    fixture.admin
+    fixture.relayer
+    stateCid
+    fixture.masterMinter
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+submitRemoveControllerTree :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  Script TransactionTree
+submitRemoveControllerTree fixture target privateKey stateCid nonce = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = RemoveControllerArgs target
+  signature <- signIntent
+    fixture.admin
+    fixture.masterMinter
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntentTree
+    fixture.admin
+    fixture.relayer
+    stateCid
+    fixture.masterMinter
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+submitRemoveControllerMustFail :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  IntentArgs ->
+  Script ()
+submitRemoveControllerMustFail
+    fixture actor privateKey stateCid nonce args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin
+    actor
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntentMustFail
+    fixture.admin
+    fixture.relayer
+    stateCid
+    actor
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+assertRemoveControllerRejected :
+  MinterIntentFixture ->
+  Party ->
+  Int ->
+  Script ()
+assertRemoveControllerRejected fixture actor expectedNonce = script do
+  Some (currentStateCid, currentState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  currentStateCid === fixture.stateCid
+  assertControllerBinding currentState fixture.minterController fixture.minter
+  assertStateNonce currentState actor expectedNonce
+
+submitConfigureMinter :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  Decimal ->
+  Script (ContractId CircleStablecoinState)
+submitConfigureMinter fixture actor privateKey stateCid nonce allowance = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureMinterArgs allowance
+  signature <- signIntent
+    fixture.admin
+    actor
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntent
+    fixture.admin
+    fixture.relayer
+    stateCid
+    actor
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+submitConfigureMinterMustFail :
+  MinterIntentFixture ->
+  Text ->
+  Decimal ->
+  Script ()
+submitConfigureMinterMustFail fixture privateKey allowance = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureMinterArgs allowance
+  signature <- signIntent
+    fixture.admin
+    fixture.minterController
+    privateKey
+    0
+    expiresAt
+    args
+  submitIntentMustFail
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    fixture.minterController
+    args
+    expiresAt
+    0
+    [(0, signature)]
+
+-- | Create the minter state for a fixture whose `enabledMinters` already holds
+-- the minter. Aborts otherwise, so a test cannot plant a contract the appliers
+-- will not reach; use `plantStrayMinterStateForFixture` for that case.
+createMinterStateForFixture :
+  MinterIntentFixture ->
+  Decimal ->
+  Script (ContractId CircleStablecoinMinterState)
+createMinterStateForFixture fixture allowance = script do
+  assertMinterFixtureEnablement fixture True
+    "createMinterStateForFixture needs minterEnabled = True"
+  submit fixture.admin $
+    createCmd CircleStablecoinMinterState with
+      instrumentId = usdcInstrumentId fixture.admin
+      minter = fixture.minter
+      allowance
+
+-- | Create a minter state for a fixture whose `enabledMinters` omits the
+-- minter, reproducing a contract left behind outside the intent flow.
+plantStrayMinterStateForFixture :
+  MinterIntentFixture ->
+  Decimal ->
+  Script (ContractId CircleStablecoinMinterState)
+plantStrayMinterStateForFixture fixture allowance = script do
+  assertMinterFixtureEnablement fixture False
+    "plantStrayMinterStateForFixture needs minterEnabled = False"
+  submit fixture.admin $
+    createCmd CircleStablecoinMinterState with
+      instrumentId = usdcInstrumentId fixture.admin
+      minter = fixture.minter
+      allowance
+
+assertMinterFixtureEnablement : MinterIntentFixture -> Bool -> Text -> Script ()
+assertMinterFixtureEnablement fixture expected message = script do
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  assertMsg message (Set.member fixture.minter state.enabledMinters == expected)
+
+submitAllowanceIntent :
+  MinterIntentFixture ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  Decimal ->
+  Script (ContractId CircleStablecoinState)
+submitAllowanceIntent fixture privateKey stateCid nonce increment = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = IncrementMinterAllowanceArgs increment
+  signature <- signIntent
+    fixture.admin
+    fixture.minterController
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntent
+    fixture.admin
+    fixture.relayer
+    stateCid
+    fixture.minterController
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+submitAllowanceIntentTree :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  IntentArgs ->
+  Script TransactionTree
+submitAllowanceIntentTree fixture actor privateKey stateCid nonce args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin
+    actor
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntentTree
+    fixture.admin
+    fixture.relayer
+    stateCid
+    actor
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+submitAllowanceIntentMustFail :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  IntentArgs ->
+  Script ()
+submitAllowanceIntentMustFail fixture actor privateKey stateCid nonce args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin
+    actor
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntentMustFail
+    fixture.admin
+    fixture.relayer
+    stateCid
+    actor
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+-- | `submitAllowanceIntentMustFail` that also pins the reason.
+submitAllowanceIntentMustFailWithMessage :
+  Text ->
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  IntentArgs ->
+  Script ()
+submitAllowanceIntentMustFailWithMessage
+    needle fixture actor privateKey stateCid nonce args = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent
+    fixture.admin
+    actor
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntentMustFailWithMessage
+    needle
+    fixture.admin
+    fixture.relayer
+    stateCid
+    actor
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+assertSuccessfulAllowanceTransition :
+  MinterIntentFixture ->
+  ContractId CircleStablecoinMinterState ->
+  Int ->
+  Decimal ->
+  Script ()
+assertSuccessfulAllowanceTransition
+    fixture originalMinterStateCid expectedNonce expectedAllowance =
+  script do
+    None <- queryContractId fixture.admin fixture.stateCid
+    None <- queryContractId fixture.admin originalMinterStateCid
+    Some (_, nextState) <- queryByKey @CircleStablecoinState
+      fixture.admin
+      (usdcInstrumentId fixture.admin)
+    assertStateNonce nextState fixture.minterController expectedNonce
+    assertControllerBinding
+      nextState fixture.minterController fixture.minter
+    Some (_, nextMinterState) <- queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+    nextMinterState.allowance === expectedAllowance
+
+assertCurrentAllowanceTransition :
+  MinterIntentFixture ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  Decimal ->
+  Script ()
+assertCurrentAllowanceTransition fixture stateCid expectedNonce expectedAllowance =
+  script do
+    Some state <- queryContractId fixture.admin stateCid
+    assertStateNonce state fixture.minterController expectedNonce
+    assertControllerBinding
+      state fixture.minterController fixture.minter
+    Some (_, minterState) <- queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+    minterState.allowance === expectedAllowance
+
+assertFailedAllowanceTransition :
+  MinterIntentFixture ->
+  ContractId CircleStablecoinMinterState ->
+  Party ->
+  Int ->
+  Decimal ->
+  Script ()
+assertFailedAllowanceTransition
+    fixture originalMinterStateCid actor expectedNonce expectedAllowance =
+  script do
+    assertNonce fixture.admin fixture.stateCid actor expectedNonce
+    Some originalMinterState <-
+      queryContractId fixture.admin originalMinterStateCid
+    originalMinterState.allowance === expectedAllowance
+    Some (currentStateCid, _) <- queryByKey @CircleStablecoinState
+      fixture.admin
+      (usdcInstrumentId fixture.admin)
+    currentStateCid === fixture.stateCid
+    Some (currentMinterStateCid, currentMinterState) <-
+      queryByKey @CircleStablecoinMinterState
+        fixture.admin
+        (usdcInstrumentId fixture.admin, fixture.minter)
+    currentMinterStateCid === originalMinterStateCid
+    currentMinterState.allowance === expectedAllowance
+
+submitRemoveMinterTree :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  Script TransactionTree
+submitRemoveMinterTree fixture actor privateKey stateCid nonce = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = RemoveMinterArgs
+  signature <- signIntent
+    fixture.admin
+    actor
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntentTree
+    fixture.admin
+    fixture.relayer
+    stateCid
+    actor
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+submitRemoveMinterMustFail :
+  MinterIntentFixture ->
+  Party ->
+  Text ->
+  ContractId CircleStablecoinState ->
+  Int ->
+  Script ()
+submitRemoveMinterMustFail fixture actor privateKey stateCid nonce = script do
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = RemoveMinterArgs
+  signature <- signIntent
+    fixture.admin
+    actor
+    privateKey
+    nonce
+    expiresAt
+    args
+  submitIntentMustFail
+    fixture.admin
+    fixture.relayer
+    stateCid
+    actor
+    args
+    expiresAt
+    nonce
+    [(0, signature)]
+
+assertMinterStateMissing : MinterIntentFixture -> Script ()
+assertMinterStateMissing fixture = script do
+  minterStates <- queryAllByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, fixture.minter)
+  minterStates === []
+
+assertMinterStatePreserved :
+  MinterIntentFixture ->
+  ContractId CircleStablecoinMinterState ->
+  Decimal ->
+  Script ()
+assertMinterStatePreserved fixture originalCid expectedAllowance = script do
+  Some originalMinterState <- queryContractId fixture.admin originalCid
+  originalMinterState.allowance === expectedAllowance
+  Some (currentMinterStateCid, currentMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+  currentMinterStateCid === originalCid
+  currentMinterState.allowance === expectedAllowance
+
+assertStateNonce : CircleStablecoinState -> Party -> Int -> Script ()
+assertStateNonce state actor expected =
+  Map.lookup actor state.authorizedSignerNonces === Some expected
+
+assertControllerBinding : CircleStablecoinState -> Party -> Party -> Script ()
+assertControllerBinding state minterController expectedMinter =
+  Map.lookup minterController state.minterControllers === Some expectedMinter
+
+createRoleRotationFixture :
+  Text ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  Bool ->
+  Bool ->
+  Bool ->
+  Script RoleRotationFixture
+createRoleRotationFixture
+    prefix
+    ownerPublicKey
+    masterMinterPublicKey
+    pauserPublicKey
+    blocklisterPublicKey
+    unblocklisterPublicKey
+    shareMasterMinterMetadataUpdater
+    shareBlocklisterUnblocklister
+    includeEmitter =
+  script do
+    admin <- allocateParty (prefix <> "-admin")
+    relayer <- allocateParty (prefix <> "-relayer")
+    owner <- allocateParty (prefix <> "-owner")
+    masterMinter <- allocateParty (prefix <> "-master-minter")
+    blocklister <- allocateParty (prefix <> "-blocklister")
+    unblocklister <- if shareBlocklisterUnblocklister
+      then pure blocklister
+      else allocateParty (prefix <> "-unblocklister")
+    pauser <- allocateParty (prefix <> "-pauser")
+    metadataUpdater <- if shareMasterMinterMetadataUpdater
+      then pure masterMinter
+      else allocateParty (prefix <> "-metadata-updater")
+    let instrumentId = usdcInstrumentId admin
+        ownerConfig = SignerKeyConfig with keys = [ownerPublicKey]; threshold = 1
+        masterMinterConfig = SignerKeyConfig with
+          keys = [masterMinterPublicKey]
+          threshold = 1
+        pauserConfig = SignerKeyConfig with keys = [pauserPublicKey]; threshold = 1
+        blocklisterConfig = SignerKeyConfig with
+          keys = [blocklisterPublicKey]
+          threshold = 1
+        unblocklisterConfig = SignerKeyConfig with
+          keys = [unblocklisterPublicKey]
+          threshold = 1
+        roleKeys =
+          [ (owner, ownerConfig)
+          , (masterMinter, masterMinterConfig)
+          , (pauser, pauserConfig)
+          , (blocklister, blocklisterConfig)
+          ]
+        roleNonces = [(owner, 0), (masterMinter, 0), (pauser, 0), (blocklister, 0)]
+    stateCid <- submit admin $ createCmd CircleStablecoinState with
+      instrumentId
+      owner
+      masterMinter
+      blocklister
+      unblocklister
+      pauser
+      metadataUpdater
+      enabledMinters = Set.empty
+      minterControllers = Map.empty
+      paused = False
+      metadata = usdcMetadata
+      authorizedSignerKeys =
+        if shareBlocklisterUnblocklister
+          then Map.fromList roleKeys
+          else Map.fromList ((unblocklister, unblocklisterConfig) :: roleKeys)
+      authorizedSignerNonces =
+        if shareBlocklisterUnblocklister
+          then Map.fromList roleNonces
+          else Map.fromList ((unblocklister, 0) :: roleNonces)
+      allowedRelayers = Set.singleton relayer
+      pendingOwnerTransfer = None
+    _ <- bootstrapEmptyBlocklist admin instrumentId
+    if includeEmitter
+      then do
+        _ <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+          instrumentId
+          blocklistMonitors = []
+          pauseMonitors = []
+          keyRotationMonitors = []
+          mintConfigMonitors = []
+        pure ()
+      else pure ()
+    pure RoleRotationFixture with
+      admin
+      relayer
+      owner
+      masterMinter
+      blocklister
+      pauser
+      unblocklister
+      metadataUpdater
+      stateCid
+
+createSignerKeyIntentFixture :
+  Text ->
+  PublicKeyHex ->
+  Optional SignerKeyConfig ->
+  Optional Int ->
+  Bool ->
+  Script SignerKeyIntentFixture
+createSignerKeyIntentFixture
+    prefix ownerPublicKey targetConfig targetNonce includeEmitter =
+  script do
+    admin <- allocateParty (prefix <> "-admin")
+    relayer <- allocateParty (prefix <> "-relayer")
+    owner <- allocateParty (prefix <> "-owner")
+    target <- allocateParty (prefix <> "-target")
+    let instrumentId = usdcInstrumentId admin
+        ownerConfig = SignerKeyConfig with
+          keys = [ownerPublicKey]
+          threshold = 1
+        signerKeys = case targetConfig of
+          Some config -> Map.insert target config (Map.singleton owner ownerConfig)
+          None -> Map.singleton owner ownerConfig
+        signerNonces = case targetNonce of
+          Some nonce -> Map.insert target nonce (Map.singleton owner 0)
+          None -> Map.singleton owner 0
+    stateCid <- submit admin $ createCmd CircleStablecoinState with
+      instrumentId
+      owner
+      masterMinter = owner
+      blocklister = owner
+      unblocklister = owner
+      pauser = owner
+      metadataUpdater = owner
+      enabledMinters = Set.empty
+      minterControllers = Map.empty
+      paused = False
+      metadata = usdcMetadata
+      authorizedSignerKeys = signerKeys
+      authorizedSignerNonces = signerNonces
+      allowedRelayers = Set.singleton relayer
+      pendingOwnerTransfer = None
+    _ <- bootstrapEmptyBlocklist admin instrumentId
+    if includeEmitter
+      then do
+        _ <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+          instrumentId
+          blocklistMonitors = []
+          pauseMonitors = []
+          keyRotationMonitors = []
+          mintConfigMonitors = []
+        pure ()
+      else pure ()
+    pure SignerKeyIntentFixture with
+      admin
+      relayer
+      owner
+      target
+      stateCid
+
+submitInvalidSignerKeyIntent :
+  SignerKeyIntentFixture ->
+  Text ->
+  Time ->
+  IntentArgs ->
+  Script ()
+submitInvalidSignerKeyIntent fixture ownerPrivateKey expiresAt args = script do
+  signature <- signIntent
+    fixture.admin fixture.owner ownerPrivateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+
+createIntentState :
+  Text ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  Script (Party, Party, Party, Party, ContractId CircleStablecoinState)
+createIntentState prefix ownerPublicKey pauserPublicKey = script do
+  createIntentStateWithAuth prefix ownerPublicKey pauserPublicKey True True
+
+createOwnershipIntentFixture :
+  Text ->
+  PublicKeyHex ->
+  Bool ->
+  Script OwnershipIntentFixture
+createOwnershipIntentFixture prefix ownerPublicKey includeEmitter = script do
+  admin <- allocateParty (prefix <> "-admin")
+  relayer <- allocateParty (prefix <> "-relayer")
+  owner <- allocateParty (prefix <> "-owner")
+  masterMinter <- allocateParty (prefix <> "-master-minter")
+  blocklister <- allocateParty (prefix <> "-blocklister")
+  unblocklister <- allocateParty (prefix <> "-unblocklister")
+  pauser <- allocateParty (prefix <> "-pauser")
+  metadataUpdater <- allocateParty (prefix <> "-metadata-updater")
+  let ownerSignerConfig = SignerKeyConfig with
+        keys = [ownerPublicKey]
+        threshold = 1
+      instrumentId = usdcInstrumentId admin
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner
+    masterMinter
+    blocklister
+    unblocklister
+    pauser
+    metadataUpdater
+    enabledMinters = Set.empty
+    minterControllers = Map.empty
+    paused = False
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.singleton owner ownerSignerConfig
+    authorizedSignerNonces = Map.singleton owner 0
+    allowedRelayers = Set.singleton relayer
+    pendingOwnerTransfer = None
+  _ <- bootstrapEmptyBlocklist admin instrumentId
+  if includeEmitter
+    then do
+      _ <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+        instrumentId
+        blocklistMonitors = []
+        pauseMonitors = []
+        keyRotationMonitors = []
+        mintConfigMonitors = []
+      pure ()
+    else pure ()
+  pure OwnershipIntentFixture with
+    ownershipAdmin = admin
+    ownershipRelayer = relayer
+    ownershipOwner = owner
+    ownershipStateCid = stateCid
+
+createOwnershipControllerIntentFixture :
+  Text ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  Script OwnershipControllerIntentFixture
+createOwnershipControllerIntentFixture
+    prefix ownerPublicKey masterMinterPublicKey controllerPublicKey = script do
+  admin <- allocateParty (prefix <> "-admin")
+  relayer <- allocateParty (prefix <> "-relayer")
+  owner <- allocateParty (prefix <> "-owner")
+  masterMinter <- allocateParty (prefix <> "-master-minter")
+  minterController <- allocateParty (prefix <> "-controller")
+  minter <- allocateParty (prefix <> "-minter")
+  let instrumentId = usdcInstrumentId admin
+      ownerConfig = SignerKeyConfig with
+        keys = [ownerPublicKey]
+        threshold = 1
+      masterMinterConfig = SignerKeyConfig with
+        keys = [masterMinterPublicKey]
+        threshold = 1
+      controllerConfig = SignerKeyConfig with
+        keys = [controllerPublicKey]
+        threshold = 1
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner
+    masterMinter
+    blocklister = owner
+    unblocklister = owner
+    pauser = owner
+    metadataUpdater = owner
+    enabledMinters = Set.empty
+    minterControllers = Map.singleton minterController minter
+    paused = False
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.fromList
+      [ (owner, ownerConfig)
+      , (masterMinter, masterMinterConfig)
+      , (minterController, controllerConfig)
+      ]
+    authorizedSignerNonces = Map.fromList
+      [(owner, 0), (masterMinter, 0), (minterController, 0)]
+    allowedRelayers = Set.singleton relayer
+    pendingOwnerTransfer = None
+  _ <- bootstrapEmptyBlocklist admin instrumentId
+  _ <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+    instrumentId
+    blocklistMonitors = []
+    pauseMonitors = []
+    keyRotationMonitors = []
+    mintConfigMonitors = []
+  pure OwnershipControllerIntentFixture with
+    overlapAdmin = admin
+    overlapRelayer = relayer
+    overlapOwner = owner
+    overlapMasterMinter = masterMinter
+    overlapController = minterController
+    overlapMinter = minter
+    overlapStateCid = stateCid
+
+createIntentStateWithAuth :
+  Text ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  Bool ->
+  Bool ->
+  Script (Party, Party, Party, Party, ContractId CircleStablecoinState)
+createIntentStateWithAuth
+    prefix ownerPublicKey pauserPublicKey includePauserKey includePauserNonce =
+  script do
+    admin <- allocateParty (prefix <> "-admin")
+    relayer <- allocateParty (prefix <> "-relayer")
+    owner <- allocateParty (prefix <> "-owner")
+    pauser <- allocateParty (prefix <> "-pauser")
+    let instrumentId = usdcInstrumentId admin
+        ownerSignerConfig = SignerKeyConfig with
+          keys = [ownerPublicKey]
+          threshold = 1
+        pauserSignerConfig = SignerKeyConfig with
+          keys = [pauserPublicKey]
+          threshold = 1
+        signerKeys =
+          if includePauserKey
+            then Map.fromList [(owner, ownerSignerConfig), (pauser, pauserSignerConfig)]
+            else Map.singleton owner ownerSignerConfig
+        signerNonces =
+          if includePauserNonce
+            then Map.fromList [(owner, 0), (pauser, 0)]
+            else Map.singleton owner 0
+    stateCid <- submit admin $ createCmd CircleStablecoinState with
+      instrumentId
+      owner
+      masterMinter = owner
+      blocklister = owner
+      unblocklister = owner
+      pauser
+      metadataUpdater = owner
+      enabledMinters = Set.empty
+      minterControllers = Map.empty
+      paused = False
+      metadata = usdcMetadata
+      authorizedSignerKeys = signerKeys
+      authorizedSignerNonces = signerNonces
+      allowedRelayers = Set.singleton relayer
+      pendingOwnerTransfer = None
+    _ <- bootstrapEmptyBlocklist admin instrumentId
+    -- Appliers emit through the admin event emitter, so its carrier
+    -- must exist for the instrument before any intent runs.
+    _ <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+      instrumentId
+      blocklistMonitors = []
+      pauseMonitors = []
+      keyRotationMonitors = []
+      mintConfigMonitors = []
+    pure (admin, relayer, owner, pauser, stateCid)
+
+-- | Allocates distinct blocklister and unblocklister parties (each with
+-- their own registered signer key and nonce entry) so blocklist tests can
+-- prove the privilege boundary between the two roles.
+--
+-- Returns `(admin, relayer, blocklister, unblocklister, stateCid)`.
+createBlocklistIntentState :
+  Text ->
+  PublicKeyHex ->
+  PublicKeyHex ->
+  Script (Party, Party, Party, Party, ContractId CircleStablecoinState)
+createBlocklistIntentState prefix blocklisterPublicKey unblocklisterPublicKey =
+  script do
+    admin <- allocateParty (prefix <> "-admin")
+    relayer <- allocateParty (prefix <> "-relayer")
+    owner <- allocateParty (prefix <> "-owner")
+    pauser <- allocateParty (prefix <> "-pauser")
+    blocklister <- allocateParty (prefix <> "-blocklister")
+    unblocklister <- allocateParty (prefix <> "-unblocklister")
+    let instrumentId = usdcInstrumentId admin
+        blocklisterSignerConfig = SignerKeyConfig with
+          keys = [blocklisterPublicKey]
+          threshold = 1
+        unblocklisterSignerConfig = SignerKeyConfig with
+          keys = [unblocklisterPublicKey]
+          threshold = 1
+    stateCid <- submit admin $ createCmd CircleStablecoinState with
+      instrumentId
+      owner
+      masterMinter = owner
+      blocklister
+      unblocklister
+      pauser
+      metadataUpdater = owner
+      enabledMinters = Set.empty
+      minterControllers = Map.empty
+      paused = False
+      metadata = usdcMetadata
+      authorizedSignerKeys = Map.fromList
+        [ (blocklister, blocklisterSignerConfig)
+        , (unblocklister, unblocklisterSignerConfig)
+        ]
+      authorizedSignerNonces = Map.fromList
+        [(blocklister, 0), (unblocklister, 0)]
+      allowedRelayers = Set.singleton relayer
+      pendingOwnerTransfer = None
+    _ <- bootstrapEmptyBlocklist admin instrumentId
+    _ <- submit admin $ createCmd CircleStablecoinAdminEventEmitter with
+      instrumentId
+      blocklistMonitors = []
+      pauseMonitors = []
+      keyRotationMonitors = []
+      mintConfigMonitors = []
+    pure (admin, relayer, blocklister, unblocklister, stateCid)
+
+assertIntentRole :
+  CircleStablecoinState ->
+  Party ->
+  (Party, IntentArgs) ->
+  Script ()
+assertIntentRole state unauthorized (authorized, args) = script do
+  isAuthorizedIntentActor state authorized args === True
+  isAuthorizedIntentActor state unauthorized args === False
+
+submitIntent :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinState ->
+  Party ->
+  IntentArgs ->
+  Time ->
+  Int ->
+  [(Int, SignatureHex)] ->
+  Script (ContractId CircleStablecoinState)
+submitIntent admin relayer stateCid actor args expiresAt nonce signatures = do
+  result <- submit (actAs relayer <> readAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_ExerciseChoiceFromIntent with
+      relayer
+      payload = encodeIntentPayload (mkSignedIntent admin actor nonce expiresAt args)
+      signatures
+      extraArgs = emptyExtraArgs
+  pure result.stateCid
+
+submitIntentTree :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinState ->
+  Party ->
+  IntentArgs ->
+  Time ->
+  Int ->
+  [(Int, SignatureHex)] ->
+  Script TransactionTree
+submitIntentTree admin relayer stateCid actor args expiresAt nonce signatures =
+  submitIntentTreeWithExtraArgs
+    admin relayer stateCid actor args expiresAt nonce signatures emptyExtraArgs
+
+submitIntentTreeWithExtraArgs :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinState ->
+  Party ->
+  IntentArgs ->
+  Time ->
+  Int ->
+  [(Int, SignatureHex)] ->
+  ExtraArgs ->
+  Script TransactionTree
+submitIntentTreeWithExtraArgs
+    admin relayer stateCid actor args expiresAt nonce signatures extraArgs =
+  submitTree (actAs relayer <> readAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_ExerciseChoiceFromIntent with
+      relayer
+      payload = encodeIntentPayload (mkSignedIntent admin actor nonce expiresAt args)
+      signatures
+      extraArgs
+
+-- | Flattens the choice names of every exercised event in the tree.
+treeExercisedChoices : TransactionTree -> [Text]
+treeExercisedChoices (TransactionTree events) = concatMap eventExercisedChoices events
+
+eventExercisedChoices : TreeEvent -> [Text]
+eventExercisedChoices (ExercisedEvent e) =
+  e.choice :: concatMap eventExercisedChoices e.childEvents
+eventExercisedChoices (CreatedEvent _) = []
+
+assertMinterAllowanceIncrementedEvent :
+  TransactionTree ->
+  Party ->
+  Decimal ->
+  Decimal ->
+  Party ->
+  Script ()
+assertMinterAllowanceIncrementedEvent
+    tree expectedMinter expectedIncrement expectedAllowance expectedController = do
+  let events : [AdminEvent_MinterAllowanceIncremented]
+      events = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  events ===
+    [AdminEvent_MinterAllowanceIncremented with
+      minter = expectedMinter
+      increment = expectedIncrement
+      newAllowance = expectedAllowance
+      minterController = expectedController]
+
+assertControllerConfiguredEvent : TransactionTree -> Party -> Party -> Script ()
+assertControllerConfiguredEvent tree expectedController expectedMinter = do
+  let configuredEvents : [AdminEvent_ControllerConfigured]
+      configuredEvents = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  configuredEvents ===
+    [AdminEvent_ControllerConfigured with
+      minterController = expectedController
+      minter = expectedMinter]
+
+assertControllerRemovedEvent : TransactionTree -> Party -> Script ()
+assertControllerRemovedEvent tree expectedController = do
+  let removedEvents : [AdminEvent_ControllerRemoved]
+      removedEvents = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  removedEvents ===
+    [AdminEvent_ControllerRemoved with minterController = expectedController]
+
+assertMinterRemovedEvent : TransactionTree -> Party -> Party -> Script ()
+assertMinterRemovedEvent tree expectedMinter expectedController = do
+  let removedEvents : [AdminEvent_MinterRemoved]
+      removedEvents = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  removedEvents ===
+    [AdminEvent_MinterRemoved with
+      minter = expectedMinter
+      minterController = expectedController]
+
+assertSignerKeySetEvent :
+  TransactionTree ->
+  Party ->
+  [PublicKeyHex] ->
+  Int ->
+  Script ()
+assertSignerKeySetEvent tree expectedParty expectedKeys expectedThreshold = do
+  let signerKeyEvents : [AdminEvent_SignerKeySet]
+      signerKeyEvents = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  signerKeyEvents ===
+    [AdminEvent_SignerKeySet with
+      party = expectedParty
+      keys = expectedKeys
+      threshold = expectedThreshold]
+
+assertRoleRotatedEvent :
+  TransactionTree -> Text -> Party -> Party -> Script ()
+assertRoleRotatedEvent tree expectedRole expectedOldParty expectedNewParty = do
+  let roleEvents : [AdminEvent_RoleRotated]
+      roleEvents = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  roleEvents ===
+    [AdminEvent_RoleRotated with
+      role = expectedRole
+      oldParty = expectedOldParty
+      newParty = expectedNewParty]
+
+assertMetadataUpdatedEvent : TransactionTree -> IntentArgs -> Script ()
+assertMetadataUpdatedEvent tree args = do
+  let updatedEvents : [AdminEvent_MetadataUpdated]
+      updatedEvents = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  case args of
+    UpdateMetadataArgs newName newSymbol newCurrency ->
+      updatedEvents ===
+        [AdminEvent_MetadataUpdated with newName; newSymbol; newCurrency]
+    _ -> abort "expected update metadata arguments"
+
+assertMonitorsUpdatedEvent :
+  TransactionTree -> MonitorScope -> [Party] -> [Party] -> Script ()
+assertMonitorsUpdatedEvent tree expectedScope expectedOld expectedNew = do
+  let updatedEvents : [AdminEvent_MonitorsUpdated]
+      updatedEvents = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  updatedEvents ===
+    [AdminEvent_MonitorsUpdated with
+      scope = expectedScope
+      oldMonitors = expectedOld
+      newMonitors = expectedNew]
+
+-- | The event carries the previous and the stored set, each in canonical
+-- order, not the submitted list.
+assertAllowedRelayersSetEvent :
+  TransactionTree -> [Party] -> [Party] -> Script ()
+assertAllowedRelayersSetEvent tree expectedOld expectedNew = do
+  let relayerEvents : [AdminEvent_AllowedRelayersSet]
+      relayerEvents = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  relayerEvents ===
+    [AdminEvent_AllowedRelayersSet with
+      oldAllowedRelayers = expectedOld
+      newAllowedRelayers = expectedNew]
+
+treeExercisedArguments : TransactionTree -> [AnyChoice]
+treeExercisedArguments (TransactionTree events) =
+  concatMap eventExercisedArguments events
+
+eventExercisedArguments : TreeEvent -> [AnyChoice]
+eventExercisedArguments (ExercisedEvent e) =
+  e.argument :: concatMap eventExercisedArguments e.childEvents
+eventExercisedArguments (CreatedEvent _) = []
+
+assertOwnerTransferProposedEvent : TransactionTree -> Party -> Party -> Script ()
+assertOwnerTransferProposedEvent tree currentOwner proposedOwner = do
+  let events : [AdminEvent_OwnerTransferProposed]
+      events = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  events === [AdminEvent_OwnerTransferProposed with currentOwner; proposedOwner]
+
+assertOwnerTransferAcceptedEvent : TransactionTree -> Party -> Party -> Script ()
+assertOwnerTransferAcceptedEvent tree oldOwner newOwner = do
+  let events : [AdminEvent_OwnerTransferAccepted]
+      events = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  events === [AdminEvent_OwnerTransferAccepted with oldOwner; newOwner]
+
+assertOwnerTransferCancelledEvent : TransactionTree -> Party -> Party -> Script ()
+assertOwnerTransferCancelledEvent tree cancelledBy proposedOwner = do
+  let events : [AdminEvent_OwnerTransferCancelled]
+      events = mapOptional
+        (fromAnyChoice @CircleStablecoinAdminEventEmitter)
+        (treeExercisedArguments tree)
+  events === [AdminEvent_OwnerTransferCancelled with cancelledBy; proposedOwner]
+
+-- | Submits an intent the way a production relayer must: acting only as the
+-- relayer, with the contracts the applier resolves disclosed explicitly. The
+-- minter state is deliberately left out, so the key resolution is answered
+-- from the relayer's view rather than the admin's.
+submitIntentWithoutMinterStateMustFailWithMessage :
+  Text ->
+  MinterIntentFixture ->
+  IntentArgs ->
+  Time ->
+  Int ->
+  [(Int, SignatureHex)] ->
+  Script ()
+submitIntentWithoutMinterStateMustFailWithMessage
+    needle fixture args expiresAt nonce signatures = script do
+  emitterCid <- case fixture.emitterCid of
+    Some cid -> pure cid
+    None -> abort "fixture is missing the admin event emitter"
+  Some stateContract <- queryDisclosure fixture.admin fixture.stateCid
+  Some emitterContract <- queryDisclosure fixture.admin emitterCid
+  submitMustFailWithMessage
+    needle
+    (actAs fixture.relayer <> discloseMany [stateContract, emitterContract]) $
+    exerciseCmd fixture.stateCid
+      CircleStablecoinState_ExerciseChoiceFromIntent with
+        relayer = fixture.relayer
+        payload = encodeIntentPayload
+          (mkSignedIntent fixture.admin fixture.minterController nonce expiresAt args)
+        signatures
+        extraArgs = emptyExtraArgs
+
+submitIntentMustFail :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinState ->
+  Party ->
+  IntentArgs ->
+  Time ->
+  Int ->
+  [(Int, SignatureHex)] ->
+  Script ()
+submitIntentMustFail admin relayer stateCid actor args expiresAt nonce signatures =
+  submitMustFail (actAs relayer <> readAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_ExerciseChoiceFromIntent with
+      relayer
+      payload = encodeIntentPayload (mkSignedIntent admin actor nonce expiresAt args)
+      signatures
+      extraArgs = emptyExtraArgs
+
+-- | `submitIntentMustFail` that also pins the reason, so a test cannot pass on
+-- an abort it was not written for.
+submitIntentMustFailWithMessage :
+  Text ->
+  Party ->
+  Party ->
+  ContractId CircleStablecoinState ->
+  Party ->
+  IntentArgs ->
+  Time ->
+  Int ->
+  [(Int, SignatureHex)] ->
+  Script ()
+submitIntentMustFailWithMessage
+    needle admin relayer stateCid actor args expiresAt nonce signatures =
+  submitMustFailWithMessage needle (actAs relayer <> readAs admin) $
+    exerciseCmd stateCid CircleStablecoinState_ExerciseChoiceFromIntent with
+      relayer
+      payload = encodeIntentPayload (mkSignedIntent admin actor nonce expiresAt args)
+      signatures
+      extraArgs = emptyExtraArgs
+
+assertNonce :
+  Party ->
+  ContractId CircleStablecoinState ->
+  Party ->
+  Int ->
+  Script ()
+assertNonce admin stateCid actor expected = script do
+  Some state <- queryContractId admin stateCid
+  Map.lookup actor state.authorizedSignerNonces === Some expected
+
+intentChoiceArguments :
+  TransactionTree -> [CircleStablecoinState_ExerciseChoiceFromIntent]
+intentChoiceArguments tree =
+  mapOptional
+    (fromAnyChoice
+      @CircleStablecoinState
+      @CircleStablecoinState_ExerciseChoiceFromIntent)
+    (treeExercisedArguments tree)

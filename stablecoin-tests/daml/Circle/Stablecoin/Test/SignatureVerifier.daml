@@ -1,0 +1,204 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Signature verifier tests for signed stablecoin intents.
+module Circle.Stablecoin.Test.SignatureVerifier where
+
+import DA.Assert ((===))
+import DA.Text qualified as Text
+import Daml.Script
+
+import Circle.Stablecoin.Common.SignatureVerifier
+import Circle.Stablecoin.Common.Types
+
+payload : BytesHex
+payload = "1234abcd"
+
+otherPayload : BytesHex
+otherPayload = "abcd1234"
+
+validLowercaseKey : PublicKeyHex
+validLowercaseKey =
+  "3056301006072a8648ce3d020106052b8104000a03420004"
+    <> "4ba5764d6bbaf8ee339f6d2c1abea49d363a146227c2f0a905547db31448cd80"
+    <> "f488b6ea55c79d2c904e1cb50ffe759bb7fe800eefcb28373ffdf870052624ac"
+
+validUppercaseKey : PublicKeyHex
+validUppercaseKey = Text.asciiToUpper validLowercaseKey
+
+test_verify_signatures_threshold_matrix : Script ()
+test_verify_signatures_threshold_matrix = script do
+  (oneOfOne, [signature0]) <- keyFixture 1 1 payload
+  assertVerification "valid 1-of-1" True oneOfOne payload [(0, signature0)]
+
+  (config, [signature0, signature1, _]) <- keyFixture 3 2 payload
+  assertVerification "valid 2-of-3" True config payload [(0, signature0), (1, signature1)]
+
+  (config, [_, _, signature2]) <- keyFixture 3 1 payload
+  assertVerification "valid 1-of-3" True config payload [(2, signature2)]
+
+  (config, [signature0, signature1, signature2]) <- keyFixture 3 3 payload
+  assertVerification "valid 3-of-3" True config payload
+    [(0, signature0), (1, signature1), (2, signature2)]
+
+  (config, [signature0, _, signature2, _, signature4]) <- keyFixture 5 3 payload
+  assertVerification "valid 3-of-5" True config payload
+    [(0, signature0), (2, signature2), (4, signature4)]
+
+  (config, [signature0, _, _]) <- keyFixture 3 2 payload
+  assertVerification "insufficient 2-of-3" False config payload [(0, signature0)]
+
+  (config, [signature0, signature1, _]) <- keyFixture 3 3 payload
+  assertVerification "insufficient 3-of-3" False config payload
+    [(0, signature0), (1, signature1)]
+
+  (config, [signature0, _, signature2, _, _]) <- keyFixture 5 3 payload
+  assertVerification "insufficient 3-of-5" False config payload
+    [(0, signature0), (2, signature2)]
+
+  (zeroThreshold, [signature0]) <- keyFixture 1 0 payload
+  assertVerification "zero threshold" False zeroThreshold payload [(0, signature0)]
+
+  (thresholdAboveKeyCount, [signature0]) <- keyFixture 1 2 payload
+  assertVerification "threshold above key count" False thresholdAboveKeyCount payload [(0, signature0)]
+
+-- | More signatures than the actor has keys is unauthorizable: strictly
+-- ascending distinct indices put at least one past the end of the key list.
+-- The explicit bound states the invariant and rejects before the scan.
+test_verify_signatures_rejects_more_signatures_than_keys : Script ()
+test_verify_signatures_rejects_more_signatures_than_keys = script do
+  (config, [signature0, signature1]) <- keyFixture 2 1 payload
+  (_, [signature2]) <- keyFixture 1 1 otherPayload
+  assertVerification "three signatures for two keys" False config payload
+    [(0, signature0), (1, signature1), (2, signature2)]
+
+test_verify_signatures_rejects_duplicate_key_index : Script ()
+test_verify_signatures_rejects_duplicate_key_index = script do
+  (config, [signature0, signature1, _]) <- keyFixture 3 2 payload
+  verifySignatures config payload [(0, signature0), (0, signature1)] === False
+
+test_verify_signatures_rejects_duplicate_signature_values : Script ()
+test_verify_signatures_rejects_duplicate_signature_values = script do
+  (config, [signature0, signature1, _]) <- keyFixture 3 3 payload
+  verifySignatures config payload
+    [(0, signature0), (1, signature1), (2, signature0)] === False
+
+test_verify_signatures_rejects_duplicate_configured_keys : Script ()
+test_verify_signatures_rejects_duplicate_configured_keys = script do
+  key <- secp256k1generatekeypair
+  signature <- secp256k1signWithEcdsaOnly key.privateKey payload
+  let config = SignerKeyConfig with
+        keys = [key.publicKey, key.publicKey]
+        threshold = 2
+  verifySignatures config payload [(0, signature), (1, signature)] === False
+
+test_verify_signatures_rejects_mixed_case_duplicate_key_and_signature : Script ()
+test_verify_signatures_rejects_mixed_case_duplicate_key_and_signature = script do
+  key <- secp256k1generatekeypair
+  signature <- secp256k1signWithEcdsaOnly key.privateKey payload
+  let config = SignerKeyConfig with
+        keys = [key.publicKey, Text.asciiToUpper key.publicKey]
+        threshold = 2
+  verifySignatures config payload
+    [(0, signature), (1, Text.asciiToUpper signature)] === False
+
+test_verify_signatures_rejects_out_of_order_signatures : Script ()
+test_verify_signatures_rejects_out_of_order_signatures = script do
+  (config, [signature0, signature1, _]) <- keyFixture 3 2 payload
+  verifySignatures config payload [(1, signature1), (0, signature0)] === False
+
+test_verify_signatures_rejects_wrong_key : Script ()
+test_verify_signatures_rejects_wrong_key = script do
+  (config, [signature0, signature1, _]) <- keyFixture 3 2 payload
+  verifySignatures config payload [(0, signature1), (1, signature0)] === False
+
+test_verify_signatures_rejects_partially_invalid_signatures : Script ()
+test_verify_signatures_rejects_partially_invalid_signatures = script do
+  (config, [signature0, _, _]) <- keyFixture 3 2 payload
+  key1 <- secp256k1generatekeypair
+  invalidSignature1 <- secp256k1signWithEcdsaOnly key1.privateKey otherPayload
+  verifySignatures config payload [(0, signature0), (1, invalidSignature1)] === False
+
+test_verify_signatures_rejects_different_payload : Script ()
+test_verify_signatures_rejects_different_payload = script do
+  (config, [signature0, signature1, _]) <- keyFixture 3 2 payload
+  verifySignatures config otherPayload [(0, signature0), (1, signature1)] === False
+
+test_verify_signatures_rejects_out_of_bounds_key_index : Script ()
+test_verify_signatures_rejects_out_of_bounds_key_index = script do
+  (config, [signature]) <- keyFixture 1 1 payload
+  verifySignatures config payload [(1, signature)] === False
+
+test_verify_signatures_rejects_negative_key_index : Script ()
+test_verify_signatures_rejects_negative_key_index = script do
+  (config, [signature]) <- keyFixture 1 1 payload
+  verifySignatures config payload [(-1, signature)] === False
+
+test_signer_key_config_accepts_secp256k1_der_public_keys : Script ()
+test_signer_key_config_accepts_secp256k1_der_public_keys = script do
+  isValidSignerKeyConfig (signerKeyConfig validLowercaseKey) === True
+  isValidSignerKeyConfig (signerKeyConfig validUppercaseKey) === True
+
+test_signer_key_config_rejects_public_key_with_wrong_length : Script ()
+test_signer_key_config_rejects_public_key_with_wrong_length = script do
+  isValidSignerKeyConfig (signerKeyConfig (Text.drop 1 validLowercaseKey)) === False
+  isValidSignerKeyConfig (signerKeyConfig (validLowercaseKey <> "0")) === False
+
+test_signer_key_config_rejects_non_hex_public_key : Script ()
+test_signer_key_config_rejects_non_hex_public_key = script do
+  let nonHexKey = Text.take 175 validLowercaseKey <> "g"
+  isValidSignerKeyConfig (signerKeyConfig nonHexKey) === False
+
+test_signer_key_config_rejects_wrong_der_public_key_prefix : Script ()
+test_signer_key_config_rejects_wrong_der_public_key_prefix = script do
+  let wrongDerPrefixKey = "3156" <> Text.drop 4 validLowercaseKey
+  isValidSignerKeyConfig (signerKeyConfig wrongDerPrefixKey) === False
+
+test_signer_key_config_rejects_wrong_curve_public_key_prefix : Script ()
+test_signer_key_config_rejects_wrong_curve_public_key_prefix = script do
+  let wrongCurvePrefixKey =
+        "3056301006072a8648ce3d020106052b8104000b03420004"
+          <> Text.drop 48 validLowercaseKey
+  isValidSignerKeyConfig (signerKeyConfig wrongCurvePrefixKey) === False
+
+signerKeyConfig : PublicKeyHex -> SignerKeyConfig
+signerKeyConfig key = SignerKeyConfig with
+  keys = [key]
+  threshold = 1
+
+assertVerification : Text -> Bool -> SignerKeyConfig -> BytesHex -> [SignerSignature] -> Script ()
+assertVerification name expected config verificationPayload signatures = do
+  let actual = verifySignatures config verificationPayload signatures
+  if actual == expected
+    then pure ()
+    else error ("Expected " <> name <> " to be " <> show expected)
+
+keyFixture : Int -> Int -> BytesHex -> Script (SignerKeyConfig, [SignatureHex])
+keyFixture keyCount threshold signedPayload = script do
+  (keys, signatures) <- signedKeys keyCount signedPayload
+  let config = SignerKeyConfig with
+        keys
+        threshold
+  pure (config, signatures)
+
+signedKeys : Int -> BytesHex -> Script ([PublicKeyHex], [SignatureHex])
+signedKeys keyCount signedPayload
+  | keyCount <= 0 = pure ([], [])
+  | otherwise = script do
+      key <- secp256k1generatekeypair
+      signature <- secp256k1signWithEcdsaOnly key.privateKey signedPayload
+      (keys, signatures) <- signedKeys (keyCount - 1) signedPayload
+      pure (key.publicKey :: keys, signature :: signatures)

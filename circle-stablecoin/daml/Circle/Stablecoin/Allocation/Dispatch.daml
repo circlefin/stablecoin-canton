@@ -1,0 +1,246 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Input-validation helpers and the shared v2 allocation promotion path.
+--
+-- Contains: `requiredBacking`, `inputBalance`, `validateInputs`,
+-- `requireValidInputs` (pure input helpers); `promoteCore` (shared
+-- locking / event-emission body used by both v2 and v1 promotion);
+-- `promote` (v2 wrapper that creates `CircleStablecoinAllocation`
+-- directly). `promoteV1` lives in `Allocation.Factory` — colocated
+-- with `CircleStablecoinAllocationV1` because that template's
+-- `allocation_executeTransferImpl` needs the factory template in the
+-- same module for `fetchByKey` — but delegates its lock/emit body to
+-- `promoteCore` here.
+module Circle.Stablecoin.Allocation.Dispatch where
+
+import DA.Foldable (mapA_)
+import DA.List (dedup, unique)
+import DA.Optional (fromOptional, isNone)
+import DA.TextMap qualified as TextMap
+
+import Circle.Stablecoin.Allocation
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Instrument.MovementEvents
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (ExtraArgs)
+import Splice.TokenStandard.Utils
+  ( basicAccount
+  , netAllocationCreditAmounts
+  , regularAccountOwner
+  )
+
+-- | Total authorizer backing required at Allocate time: `nextIterationFunding`
+-- minus the allocation's net credit (receiver-side legs minus sender-side
+-- legs), floored at 0. Matches Amulet's `requiredFundingAmount` — an
+-- authorizer who's a net receiver doesn't need to lock upfront because
+-- the incoming credit covers the reserved funding. `promote`/`promoteV1`
+-- lock exactly this and the factory input-validation sites gate on the
+-- same amount to close the underfund vector.
+requiredBacking :
+  HoldingV2.InstrumentId -> AllocationV2.AllocationSpecification -> Decimal
+requiredBacking instrumentId allocation =
+  let netCredit = fromOptional 0.0 $
+        TextMap.lookup instrumentId.id
+          (netAllocationCreditAmounts allocation.authorizer allocation.transferLegSides)
+      funding =
+        nextIterationFundingAmount instrumentId allocation.nextIterationFunding
+  in max 0.0 (funding - netCredit)
+
+-- | Sum of an input-holding list.
+inputBalance : [CircleStablecoinHolding] -> Decimal
+inputBalance holdings = sum (map (.amount) holdings)
+
+-- | Check input holdings against the current invariants without side effects.
+-- Returns `None` on success, `Some msg` on the first failure.
+-- Precondition: `inputs` has already been fetched and matches `inputCids` by position.
+validateInputs :
+  HoldingV2.InstrumentId -> Party -> Decimal -> [CircleStablecoinHolding] ->
+  Optional Text
+validateInputs instrumentId authorizer netOut inputs
+  | not (all (\h -> h.account == basicAccount authorizer) inputs) =
+      Some "allocation input holdings must belong to the authorizer"
+  | not (all (\h -> isNone h.lock) inputs) =
+      Some "allocation input holdings must be unlocked"
+  | not (all (\h -> h.instrumentId == instrumentId) inputs) =
+      Some "allocation input holdings must match instrument"
+  | inputBalance inputs < netOut =
+      Some "insufficient input holdings for allocation"
+  | otherwise = None
+
+-- | Fetch and shape-validate the input holdings. Aborts on duplicate CIDs,
+-- inactive input (via `fetch`), wrong owner/instrument, still-locked
+-- input, or insufficient balance for `netOut`. Runs unconditionally on
+-- any provided inputs, even when `netOut == 0.0`.
+--
+-- At `netOut == 0.0` nothing is locked and `promoteCore` returns the inputs
+-- unchanged as `authorizerChangeCids`, so the ownership check is the only
+-- thing keeping another party's holdings out of the authorizer's reported
+-- change.
+requireValidInputs :
+  HoldingV2.InstrumentId -> Party -> Decimal ->
+  [ContractId CircleStablecoinHolding] ->
+  Update ()
+requireValidInputs instrumentId authorizer netOut inputCids = do
+  -- Duplicate CIDs would double-count in `inputBalance` and later cause
+  -- `promote` to archive the same contract twice.
+  assertMsg "allocation input holdings must be unique"
+    (unique inputCids)
+  inputs <- mapA fetch inputCids
+  case validateInputs instrumentId authorizer netOut inputs of
+    None -> pure ()
+    Some errorMessage -> abort errorMessage
+
+-- | Shared locking / event-emission core for both `promote` (v2 primary)
+-- and `promoteV1` (v1 companion). Locks authorizer backing sized to
+-- `requiredBacking`, optionally returns change, then delegates the final
+-- template create to `mkAllocation` so the caller decides whether to wrap
+-- the inner `CircleStablecoinAllocation` in a v1 companion. Emits an
+-- `EventLog_HoldingsChange` per CIP-0112.
+--
+-- `createdAt` is the caller's top-level `AllocationFactory_Allocate.requestedAt`
+-- (the v1 bridge forwards `arg.requestedAt`, not `settlement.requestedAt`), and
+-- also anchors the per-iteration `expiresAt` derived here. Deriving it in the
+-- core rather than per caller keeps the v1 companion and the v2 primary on the
+-- same cap.
+--
+-- Preconditions:
+--   * `inputCids` reference unlocked holdings on `instrumentId` owned by
+--     `authorizer`, summing to at least `requiredBacking instrumentId allocation`.
+--   * Caller has admin + authorizer authority in scope.
+promoteCore :
+  HoldingV2.InstrumentId ->
+  AllocationV2.AllocationSpecification ->
+  AllocationV2.SettlementInfo ->
+  [ContractId CircleStablecoinHolding] ->
+  Time ->
+  ExtraArgs ->
+  (CircleStablecoinAllocation ->
+    Update (ContractId AllocationV2.Allocation)) ->
+  Update AllocationInstructionV2.AllocationInstructionResult
+promoteCore instrumentId allocation settlement inputCids createdAt extraArgs mkAllocation = do
+  let authorizer = regularAccountOwner allocation.authorizer
+      netOut = requiredBacking instrumentId allocation
+  -- The in-future guard only applies when backing is locked: it exists to
+  -- stop funds being stranded behind an already-expired allocation. An
+  -- unfunded allocation locks nothing, and the v1 ExecuteTransfer bridge
+  -- creates one that is settled in the same transaction, so CIP-0056
+  -- requires it to succeed while `settleBefore` is in the future.
+  expiresAt <- if netOut > 0.0
+    then computeAllocationExpiry "allocation.expiresAt" createdAt
+      allocation.settlementDeadline
+    else pure (computeAllocationExpiryInternal createdAt allocation.settlementDeadline)
+  (backingCids, changeCids) <- if netOut > 0.0 then do
+    inputHoldings <- mapA fetch inputCids
+    let totalBalance = inputBalance inputHoldings
+    -- Defense-in-depth: the factory's `requireValidInputs` already gates
+    -- callers on this, but this is the last mile before backing is
+    -- locked, so refuse a shortfall here too. Catches any future caller
+    -- that forgets to preflight against `requiredBacking`.
+    assertMsg "insufficient input holdings for allocation"
+      (totalBalance >= netOut)
+    mapA_ archive inputCids
+    let lock = HoldingV2.Lock with
+          -- CIP-0112 documents Lock.holders as a unique list.
+          -- `isValidSettlementInfoV2` only enforces non-emptiness on
+          -- `executors`, so `dedup` defensively normalizes any caller-supplied
+          -- duplicates before they reach the lock.
+          holders = dedup settlement.executors
+          expiresAt = Some expiresAt
+          expiresAfter = None
+          context = Some settlement.id
+    backingCid <- create CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount authorizer
+      amount = netOut
+      lock = Some lock
+    changeCids <- if totalBalance > netOut then do
+      changeCid <- create CircleStablecoinHolding with
+        instrumentId
+        account = basicAccount authorizer
+        amount = totalBalance - netOut
+        lock = None
+      pure [changeCid]
+    else pure []
+    pure ([backingCid], changeCids)
+  else
+    -- Net-zero path: no backing to lock. Any supplied inputs pass through
+    -- as change (unchanged references) so callers see them in
+    -- `authorizerChangeCids` per CIP-0112 — every input holding not used
+    -- for funding must be surfaced back to the authorizer.
+    pure ([], inputCids)
+
+  let innerAllocation = CircleStablecoinAllocation with
+        instrumentId
+        settlement
+        allocation
+        holdingCids = backingCids
+        createdAt
+        numIterations = 0
+        originalAllocationCid = None
+        expiresAt
+        meta = extraArgs.meta
+  allocationCid <- mkAllocation innerAllocation
+
+  -- Emit an EventLog_HoldingsChange for the archived inputs + new locked
+  -- backing and optional change. Skip the net-zero path (no Holdings were
+  -- archived or created) so downstream event consumers see one event per
+  -- meaningful holdings mutation, not empty envelopes.
+  if netOut > 0.0 then do
+    movementEmitter <- fetchMovementEmitter instrumentId
+    -- At lock/promote time holdings are restructured within the authorizer's
+    -- account (inputs consumed, locked backing + change created). No
+    -- cross-party transfer occurs, so transferLegSides = []. The actual
+    -- transfer legs belong only in the settlement-time
+    -- `EventLog_HoldingsChange` emitted by `settleAllocationCore`.
+    logHoldingsChange movementEmitter
+      (basicAccount authorizer)
+      (map (toInterfaceContractId @HoldingV2.Holding) inputCids)
+      []
+      (map (toInterfaceContractId @HoldingV2.Holding) backingCids
+        <> map (toInterfaceContractId @HoldingV2.Holding) changeCids)
+      extraArgs
+  else pure ()
+
+  let authorizerChangeCids = if null changeCids
+        then TextMap.empty
+        else TextMap.fromList
+          [(instrumentId.id,
+            map (toInterfaceContractId @HoldingV2.Holding) changeCids)]
+
+  pure AllocationInstructionV2.AllocationInstructionResult with
+    output = AllocationInstructionV2.AllocationInstructionResult_Completed with
+      allocationCid
+    authorizerChangeCids
+    meta = extraArgs.meta
+
+-- | v2 promotion: creates a `CircleStablecoinAllocation` directly.
+promote :
+  HoldingV2.InstrumentId ->
+  AllocationV2.AllocationSpecification ->
+  AllocationV2.SettlementInfo ->
+  [ContractId CircleStablecoinHolding] ->
+  Time ->
+  ExtraArgs ->
+  Update AllocationInstructionV2.AllocationInstructionResult
+promote instrumentId allocation settlement inputCids requestedAt extraArgs =
+  promoteCore instrumentId allocation settlement inputCids
+    requestedAt
+    extraArgs $ \inner -> do
+      cid <- create inner
+      pure (toInterfaceContractId cid)

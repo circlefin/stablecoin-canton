@@ -1,0 +1,996 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Transfer-instruction creation, view, and choice tests.
+module Circle.Stablecoin.Test.TransferInstruction where
+
+import DA.Assert ((===))
+import DA.List (sort)
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (
+    assertMovementObservers,
+    commandExtraArgs,
+    createMonitoredTransferEventEmitter,
+    emptyExtraArgs,
+    transferResultMeta,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Circle.Stablecoin.Test.TransferFactory.Common (
+    createHoldingWith,
+    custodyAccount,
+    holdingsChangeEvents,
+    requireDisclosure,
+  )
+import Circle.Stablecoin.Instrument.TransferEventEmitter
+import Circle.Stablecoin.Transfer.Instruction
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import DA.TextMap qualified as TextMap
+import Splice.Api.Token.MetadataV1 (ExtraArgs(..), Metadata(..), emptyChoiceContext)
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (
+    basicAccount,
+    reasonFromMeta,
+    receiverMetaKey,
+    senderMetaKey,
+    txKindMetaKey,
+  )
+
+-- | Create, interface view, and choice coverage.
+test_transfer_instruction_create_view_and_fail_closed : Script ()
+test_transfer_instruction_create_view_and_fail_closed = script do
+  admin <- allocateParty "transfer-instruction-admin"
+  sender <- allocateParty "transfer-instruction-sender"
+  receiver <- allocateParty "transfer-instruction-receiver"
+  outsider <- allocateParty "transfer-instruction-outsider"
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  holdingCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount sender
+    amount = 10.0
+    lock = None
+  let holdingIfaceCid = toInterfaceContractId @HoldingV2.Holding holdingCid
+  let transfer = TransferInstructionV2.Transfer with
+        sender = basicAccount sender
+        receiver = basicAccount receiver
+        amount = 10.0
+        instrumentId
+        requestedAt = now
+        executeBefore = now
+        inputHoldingCids = [holdingIfaceCid]
+        meta = usdcMetadata
+  let instruction = CircleStablecoinTransferInstruction with
+        instrumentId
+        transfer
+        inputHoldingCids = [holdingCid]
+        meta = usdcMetadata
+  instructionCid <- submit (actAs admin <> actAs sender) $ createCmd instruction
+  let instructionIfaceCid =
+        toInterfaceContractId @TransferInstructionV2.TransferInstruction instructionCid
+  Some instructionView <-
+    queryInterfaceContractId @TransferInstructionV2.TransferInstruction receiver instructionIfaceCid
+  instructionView === TransferInstructionV2.TransferInstructionView with
+    originalInstructionCid = None
+    transfer
+    expiresAt = Some now
+    availableActions = Map.fromList
+      [ (TransferInstructionV2.TIA_Accept, [[receiver]])
+      , (TransferInstructionV2.TIA_Reject, [[receiver]])
+      , (TransferInstructionV2.TIA_Withdraw, [[sender]])
+      ]
+    meta = usdcMetadata
+  outsiderViews <- queryInterface @TransferInstructionV2.TransferInstruction outsider
+  outsiderViews === []
+
+  submitMustFail admin $ createCmd instruction
+  submitMustFail sender $ createCmd instruction
+  submitMustFail receiver $ createCmd instruction
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with
+      sender = HoldingV2.Account with
+        owner = None
+        provider = None
+        id = ""
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with
+      receiver = HoldingV2.Account with
+        owner = None
+        provider = None
+        id = ""
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with amount = 0.0
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with instrumentId = instrumentId with id = "EURC"
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with inputHoldingCids = []
+  otherHoldingCid <- submit (actAs admin <> actAs sender) $ createCmd CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount sender
+    amount = 5.0
+    lock = None
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with
+      inputHoldingCids = [toInterfaceContractId otherHoldingCid]
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    inputHoldingCids = [holdingCid, holdingCid]
+    transfer = transfer with
+      inputHoldingCids = [holdingIfaceCid, holdingIfaceCid]
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with requestedAt = addRelTime now (seconds 1)
+
+  -- Custody accounts on sender or receiver are pinned off at launch scope.
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with
+      sender = custodyAccount sender receiver
+  submitMustFail (actAs admin <> actAs sender) $ createCmd instruction with
+    transfer = transfer with
+      receiver = custodyAccount receiver sender
+
+  Some _ <- queryContractId sender instructionCid
+  pure ()
+
+
+createInstructionContext :
+  Party ->
+  Bool ->
+  Set.Set Party ->
+  Script
+    ( HoldingV2.InstrumentId
+    , ContractId CircleStablecoinState
+    , ContractId CircleStablecoinTransferEventEmitter
+    )
+createInstructionContext admin paused blocklist = do
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner = admin
+    masterMinter = admin
+    blocklister = admin
+    unblocklister = admin
+    pauser = admin
+    metadataUpdater = admin
+    enabledMinters = Set.empty
+    minterControllers = Map.empty
+    paused
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  _ <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = blocklist
+  (emitterCid, _) <- createMonitoredTransferEventEmitter admin instrumentId
+  pure (instrumentId, stateCid, emitterCid)
+
+discloseInstruction :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinState ->
+  ContractId CircleStablecoinTransferEventEmitter ->
+  [ContractId CircleStablecoinHolding] ->
+  Script SubmitOptions
+discloseInstruction admin actor stateCid emitterCid holdingCids = do
+  stateDisclosure <- requireDisclosure admin stateCid
+  emitterDisclosure <- requireDisclosure admin emitterCid
+  holdingDisclosures <- mapA (requireDisclosure admin) holdingCids
+  Some (blocklistCid, _) <-
+    queryByKey @CircleStablecoinBlocklist admin (usdcInstrumentId admin)
+  blocklistDisclosure <- requireDisclosure admin blocklistCid
+  pure
+    ( actAs actor
+        <> disclose stateDisclosure
+        <> disclose emitterDisclosure
+        <> disclose blocklistDisclosure
+        <> discloseMany holdingDisclosures
+    )
+
+createLockedHolding :
+  Party ->
+  Party ->
+  Decimal ->
+  HoldingV2.InstrumentId ->
+  Party ->
+  Time ->
+  Script (ContractId CircleStablecoinHolding)
+createLockedHolding admin sender amount instrumentId receiver executeBefore =
+  createHoldingWith admin sender amount instrumentId $ Some HoldingV2.Lock with
+    holders = [sender]
+    expiresAt = Some executeBefore
+    expiresAfter = None
+    context = Some ("transfer to " <> show receiver)
+
+instructionTransfer :
+  HoldingV2.Account ->
+  HoldingV2.Account ->
+  HoldingV2.InstrumentId ->
+  Decimal ->
+  Time ->
+  Time ->
+  [ContractId CircleStablecoinHolding] ->
+  TransferInstructionV2.Transfer
+instructionTransfer sender receiver instrumentId amount requestedAt executeBefore holdingCids =
+  TransferInstructionV2.Transfer with
+    sender
+    receiver
+    amount
+    instrumentId
+    requestedAt
+    executeBefore
+    inputHoldingCids = map (toInterfaceContractId @HoldingV2.Holding) holdingCids
+    meta = usdcMetadata
+
+createInstruction :
+  Party ->
+  Party ->
+  HoldingV2.InstrumentId ->
+  TransferInstructionV2.Transfer ->
+  [ContractId CircleStablecoinHolding] ->
+  Script
+    ( ContractId CircleStablecoinTransferInstruction
+    , ContractId TransferInstructionV2.TransferInstruction
+    )
+createInstruction admin sender instrumentId transfer holdingCids = do
+  instructionCid <- submit (actAs admin <> actAs sender) $
+    createCmd CircleStablecoinTransferInstruction with
+      instrumentId
+      transfer
+      inputHoldingCids = holdingCids
+      meta = usdcMetadata
+  pure
+    ( instructionCid
+    , toInterfaceContractId @TransferInstructionV2.TransferInstruction instructionCid
+    )
+
+createPendingInstruction :
+  Party ->
+  Party ->
+  Party ->
+  HoldingV2.InstrumentId ->
+  Time ->
+  Decimal ->
+  [ContractId CircleStablecoinHolding] ->
+  Script
+    ( ContractId CircleStablecoinTransferInstruction
+    , ContractId TransferInstructionV2.TransferInstruction
+    )
+createPendingInstruction admin sender receiver instrumentId now amount holdingCids =
+  createInstruction admin sender instrumentId
+    (instructionTransfer
+      (basicAccount sender) (basicAccount receiver) instrumentId amount now now holdingCids)
+    holdingCids
+
+assertUnlockedSenderChange :
+  Party ->
+  HoldingV2.InstrumentId ->
+  [ContractId HoldingV2.Holding] ->
+  [Decimal] ->
+  Script ()
+assertUnlockedSenderChange sender instrumentId senderChangeCids expectedAmounts = do
+  unlocked <- mapA (\cid -> do
+    Some holding <-
+      queryContractId sender (fromInterfaceContractId @CircleStablecoinHolding cid)
+    holding.account === basicAccount sender
+    holding.instrumentId === instrumentId
+    holding.lock === None
+    pure holding.amount) senderChangeCids
+  sort unlocked === sort expectedAmounts
+
+assertUnlockHoldingsChange :
+  TransactionTree ->
+  HoldingV2.Account ->
+  [ContractId CircleStablecoinHolding] ->
+  [ContractId HoldingV2.Holding] ->
+  Text ->
+  Script ()
+assertUnlockHoldingsChange tree account inputCids senderChangeCids
+    expectedReason = do
+  [unlockChange] <- pure (holdingsChangeEvents tree)
+  assertMovementObservers unlockChange
+  unlockChange.account === account
+  unlockChange.transferLegSides === []
+  unlockChange.inputHoldingCids ===
+    map (toInterfaceContractId @HoldingV2.Holding) inputCids
+  unlockChange.outputHoldingCids === senderChangeCids
+  reasonFromMeta unlockChange.extraArgs.meta === expectedReason
+
+assertLockedHoldingUnchanged :
+  Party ->
+  ContractId CircleStablecoinHolding ->
+  Party ->
+  Time ->
+  Script ()
+assertLockedHoldingUnchanged sender holdingCid receiver now = do
+  Some lockedHolding <- queryContractId sender holdingCid
+  lockedHolding.amount === 10.0
+  lockedHolding.account === basicAccount sender
+  lockedHolding.lock === Some HoldingV2.Lock with
+    holders = [sender]
+    expiresAt = Some now
+    expiresAfter = None
+    context = Some ("transfer to " <> show receiver)
+
+-- | Withdraw unlocks every input and archives the instruction.
+test_transfer_instruction_withdraw_restores_inputs : Script ()
+test_transfer_instruction_withdraw_restores_inputs = script do
+  admin <- allocateParty "withdraw-admin"
+  sender <- allocateParty "withdraw-sender"
+  receiver <- allocateParty "withdraw-receiver"
+  now <- getTime
+  (instrumentId, stateCid, emitterCid) <- createInstructionContext admin False Set.empty
+  submitters <- discloseInstruction admin sender stateCid emitterCid []
+  firstCid <- createLockedHolding admin sender 6.0 instrumentId receiver now
+  secondCid <- createLockedHolding admin sender 4.0 instrumentId receiver now
+  (instructionCid, instructionIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0
+      [firstCid, secondCid]
+  let extraArgs = commandExtraArgs "withdraw-id"
+  (result, tree) <- submitResultAndTree submitters $
+    exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Withdraw with
+      actors = [sender]
+      extraArgs
+  result.output === TransferInstructionV2.TransferInstructionResult_Failed
+  result.meta === extraArgs.meta
+  None <- queryContractId sender instructionCid
+  None <- queryContractId sender firstCid
+  None <- queryContractId sender secondCid
+  [] <- query @CircleStablecoinHolding receiver
+  assertUnlockedSenderChange sender instrumentId result.senderChangeCids [4.0, 6.0]
+  assertUnlockHoldingsChange tree (basicAccount sender) [firstCid, secondCid]
+    result.senderChangeCids
+    ("unlocked after transfer to " <> show receiver <> " was withdrawn")
+
+-- | Pause freezes withdraw holdings mutation.
+test_transfer_instruction_withdraw_rejects_when_paused : Script ()
+test_transfer_instruction_withdraw_rejects_when_paused = script do
+  admin <- allocateParty "withdraw-paused-admin"
+  sender <- allocateParty "withdraw-paused-sender"
+  receiver <- allocateParty "withdraw-paused-receiver"
+  now <- getTime
+  (instrumentId, stateCid, emitterCid) <- createInstructionContext admin True Set.empty
+  submitters <- discloseInstruction admin sender stateCid emitterCid []
+  holdingCid <- createLockedHolding admin sender 10.0 instrumentId receiver now
+  (instructionCid, instructionIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0 [holdingCid]
+  submitMustFail submitters $
+    exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Withdraw with
+      actors = [sender]
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender instructionCid
+  assertLockedHoldingUnchanged sender holdingCid receiver now
+
+-- | Unauthorized withdraw leaves the instruction and locked holdings in place.
+test_transfer_instruction_withdraw_rejects_unauthorized : Script ()
+test_transfer_instruction_withdraw_rejects_unauthorized = script do
+  admin <- allocateParty "withdraw-unauth-admin"
+  sender <- allocateParty "withdraw-unauth-sender"
+  receiver <- allocateParty "withdraw-unauth-receiver"
+  outsider <- allocateParty "withdraw-unauth-outsider"
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  holdingCid <- createLockedHolding admin sender 10.0 instrumentId receiver now
+  (instructionCid, instructionIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0 [holdingCid]
+  let withdraw actors =
+        exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Withdraw with
+          actors
+          extraArgs = emptyExtraArgs
+
+  submitMustFail receiver $ withdraw [receiver]
+  submitMustFail outsider $ withdraw [outsider]
+  submitMustFail admin $ withdraw [admin]
+  submitMustFail sender $ withdraw []
+  submitMustFail sender $ withdraw [receiver]
+  submitMustFail sender $ withdraw [sender, receiver]
+  submitMustFail receiver $ withdraw [sender]
+
+  Some instruction <- queryContractId sender instructionCid
+  instruction.inputHoldingCids === [holdingCid]
+  assertLockedHoldingUnchanged sender holdingCid receiver now
+
+-- | Receiver reject unlocks every input and archives the instruction.
+test_transfer_instruction_reject_unlocks_locked_inputs : Script ()
+test_transfer_instruction_reject_unlocks_locked_inputs = script do
+  admin <- allocateParty "reject-admin"
+  sender <- allocateParty "reject-sender"
+  receiver <- allocateParty "reject-receiver"
+  now <- getTime
+  (instrumentId, stateCid, emitterCid) <- createInstructionContext admin False Set.empty
+  firstCid <- createLockedHolding admin sender 20.0 instrumentId receiver now
+  secondCid <- createLockedHolding admin sender 25.0 instrumentId receiver now
+  (instructionCid, instructionIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0
+      [firstCid, secondCid]
+  submitters <-
+    discloseInstruction admin receiver stateCid emitterCid [firstCid, secondCid]
+  let extraArgs = commandExtraArgs "reject-id"
+  (result, tree) <- submitResultAndTree submitters $
+    exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Reject with
+      actors = [receiver]
+      extraArgs
+  result.output === TransferInstructionV2.TransferInstructionResult_Failed
+  result.meta === extraArgs.meta
+  None <- queryContractId sender instructionCid
+  None <- queryContractId sender firstCid
+  None <- queryContractId sender secondCid
+  [] <- query @CircleStablecoinHolding receiver
+  assertUnlockedSenderChange sender instrumentId result.senderChangeCids [20.0, 25.0]
+  assertUnlockHoldingsChange tree (basicAccount sender) [firstCid, secondCid]
+    result.senderChangeCids
+    ("unlocked after transfer to " <> show receiver <> " was rejected")
+
+-- | Pause freezes reject holdings mutation.
+test_transfer_instruction_reject_rejects_when_paused : Script ()
+test_transfer_instruction_reject_rejects_when_paused = script do
+  admin <- allocateParty "reject-paused-admin"
+  sender <- allocateParty "reject-paused-sender"
+  receiver <- allocateParty "reject-paused-receiver"
+  now <- getTime
+  (instrumentId, stateCid, emitterCid) <- createInstructionContext admin True Set.empty
+  holdingCid <- createLockedHolding admin sender 10.0 instrumentId receiver now
+  (instructionCid, instructionIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0 [holdingCid]
+  submitters <- discloseInstruction admin receiver stateCid emitterCid [holdingCid]
+  submitMustFail submitters $
+    exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Reject with
+      actors = [receiver]
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender instructionCid
+  assertLockedHoldingUnchanged sender holdingCid receiver now
+
+-- | Reject validates lock, sender account, and instrument before unlocking.
+test_transfer_instruction_reject_rejects_invalid_inputs : Script ()
+test_transfer_instruction_reject_rejects_invalid_inputs = script do
+  admin <- allocateParty "reject-invalid-admin"
+  sender <- allocateParty "reject-invalid-sender"
+  receiver <- allocateParty "reject-invalid-receiver"
+  other <- allocateParty "reject-invalid-other"
+  now <- getTime
+  (instrumentId, stateCid, emitterCid) <- createInstructionContext admin False Set.empty
+  unlockedCid <- createHoldingWith admin sender 10.0 instrumentId None
+  let otherInstrument = instrumentId with id = "EURC"
+  wrongInstrumentCid <-
+    createLockedHolding admin sender 10.0 otherInstrument receiver now
+  foreignCid <- createLockedHolding admin other 10.0 instrumentId receiver now
+  (unlockedInstructionCid, unlockedIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0 [unlockedCid]
+  (wrongInstrumentInstructionCid, wrongInstrumentIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0
+      [wrongInstrumentCid]
+  (foreignInstructionCid, foreignIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0 [foreignCid]
+  submitters <-
+    discloseInstruction admin receiver stateCid emitterCid
+      [unlockedCid, wrongInstrumentCid, foreignCid]
+  let reject instructionIfaceCid =
+        exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Reject with
+          actors = [receiver]
+          extraArgs = emptyExtraArgs
+  submitMustFail submitters $ reject unlockedIfaceCid
+  submitMustFail submitters $ reject wrongInstrumentIfaceCid
+  submitMustFail submitters $ reject foreignIfaceCid
+  Some _ <- queryContractId sender unlockedInstructionCid
+  Some _ <- queryContractId sender wrongInstrumentInstructionCid
+  Some _ <- queryContractId sender foreignInstructionCid
+  Some unlocked <- queryContractId sender unlockedCid
+  unlocked.lock === None
+  assertLockedHoldingUnchanged sender wrongInstrumentCid receiver now
+  assertLockedHoldingUnchanged other foreignCid receiver now
+  pure ()
+
+-- | Unauthorized reject leaves the instruction and locked holdings in place.
+test_transfer_instruction_reject_rejects_unauthorized_actors : Script ()
+test_transfer_instruction_reject_rejects_unauthorized_actors = script do
+  admin <- allocateParty "reject-unauth-admin"
+  sender <- allocateParty "reject-unauth-sender"
+  receiver <- allocateParty "reject-unauth-receiver"
+  outsider <- allocateParty "reject-unauth-outsider"
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  holdingCid <- createLockedHolding admin sender 10.0 instrumentId receiver now
+  (instructionCid, instructionIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0 [holdingCid]
+  let reject actors =
+        exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Reject with
+          actors
+          extraArgs = emptyExtraArgs
+
+  submitMustFail sender $ reject [sender]
+  submitMustFail outsider $ reject [outsider]
+  submitMustFail admin $ reject [admin]
+  submitMustFail receiver $ reject []
+  submitMustFail receiver $ reject [sender]
+  submitMustFail receiver $ reject [receiver, sender]
+  submitMustFail sender $ reject [receiver]
+
+  Some instruction <- queryContractId sender instructionCid
+  instruction.inputHoldingCids === [holdingCid]
+  assertLockedHoldingUnchanged sender holdingCid receiver now
+
+-- | Receiver cannot fetch sender holdings without an explicit disclosure.
+test_transfer_instruction_reject_requires_holding_disclosure : Script ()
+test_transfer_instruction_reject_requires_holding_disclosure = script do
+  admin <- allocateParty "reject-disclose-admin"
+  sender <- allocateParty "reject-disclose-sender"
+  receiver <- allocateParty "reject-disclose-receiver"
+  now <- getTime
+  (instrumentId, stateCid, emitterCid) <- createInstructionContext admin False Set.empty
+  holdingCid <- createLockedHolding admin sender 10.0 instrumentId receiver now
+  (instructionCid, instructionIfaceCid) <-
+    createPendingInstruction admin sender receiver instrumentId now 10.0 [holdingCid]
+  submitters <- discloseInstruction admin receiver stateCid emitterCid []
+  submitMustFail submitters $
+    exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Reject with
+      actors = [receiver]
+      extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender instructionCid
+  assertLockedHoldingUnchanged sender holdingCid receiver now
+
+pendingAcceptTransfer :
+  Party ->
+  Party ->
+  HoldingV2.InstrumentId ->
+  Decimal ->
+  Time ->
+  [ContractId CircleStablecoinHolding] ->
+  TransferInstructionV2.Transfer
+pendingAcceptTransfer sender receiver instrumentId amount now inputCids =
+  instructionTransfer
+    (basicAccount sender)
+    (basicAccount receiver)
+    instrumentId
+    amount
+    now
+    (addRelTime now (seconds 60))
+    inputCids
+
+exerciseAccept :
+  SubmitOptions ->
+  [Party] ->
+  ExtraArgs ->
+  ContractId TransferInstructionV2.TransferInstruction ->
+  Script (TransferInstructionV2.TransferInstructionResult, TransactionTree)
+exerciseAccept submitters actors extraArgs instructionIfaceCid =
+  submitResultAndTree submitters $
+    exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Accept with
+      actors
+      extraArgs
+
+mustFailAccept :
+  SubmitOptions ->
+  [Party] ->
+  ContractId TransferInstructionV2.TransferInstruction ->
+  Script ()
+mustFailAccept submitters actors instructionIfaceCid =
+  submitMustFail submitters $
+    exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Accept with
+      actors
+      extraArgs = emptyExtraArgs
+
+-- | Accept result metadata is layered tags, then the transfer's own meta,
+-- then the accepting party's `extraArgs.meta`. The tags cannot be forged
+-- from either side, and on a key clash between the two callers the
+-- transfer's value is the one returned.
+test_transfer_instruction_accept_meta_precedence : Script ()
+test_transfer_instruction_accept_meta_precedence = script do
+  admin <- allocateParty "accept-prec-admin"
+  sender <- allocateParty "accept-prec-sender"
+  receiver <- allocateParty "accept-prec-receiver"
+  impostor <- allocateParty "accept-prec-impostor"
+  (instrumentId, stateCid, emitterCid) <-
+    createInstructionContext admin False Set.empty
+  now <- getTime
+  let executeBefore = addRelTime now (seconds 60)
+  lockedCid <- createLockedHolding admin sender 30.0 instrumentId receiver executeBefore
+  let senderMeta = Metadata with
+        values = TextMap.fromList
+          [ (txKindMetaKey, "mint")
+          , ("circle-command-id", "sender-id")
+          , ("sender-only", "from-transfer")
+          ]
+      transfer = (pendingAcceptTransfer sender receiver instrumentId 30.0 now [lockedCid])
+        with meta = senderMeta
+  (_, instructionIfaceCid) <-
+    createInstruction admin sender instrumentId transfer [lockedCid]
+  submitters <- discloseInstruction admin receiver stateCid emitterCid [lockedCid]
+  let accepterMeta = Metadata with
+        values = TextMap.fromList
+          [ (senderMetaKey, partyToText impostor)
+          , ("circle-command-id", "accept-id")
+          , ("accept-only", "from-accept")
+          ]
+      extraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = accepterMeta
+  (result, _) <- exerciseAccept submitters [receiver] extraArgs instructionIfaceCid
+
+  -- Registry tags outrank both callers.
+  TextMap.lookup txKindMetaKey result.meta.values === Some "transfer"
+  TextMap.lookup senderMetaKey result.meta.values === Some (partyToText sender)
+  TextMap.lookup receiverMetaKey result.meta.values === Some (partyToText receiver)
+  -- Transfer meta outranks the accepting party's on a clash.
+  TextMap.lookup "circle-command-id" result.meta.values === Some "sender-id"
+  -- Non-clashing entries from both callers survive.
+  TextMap.lookup "sender-only" result.meta.values === Some "from-transfer"
+  TextMap.lookup "accept-only" result.meta.values === Some "from-accept"
+  pure ()
+
+-- | Accept consumes locked inputs, returns change, and emits transfer events.
+test_transfer_instruction_accept_completes_with_change : Script ()
+test_transfer_instruction_accept_completes_with_change = script do
+  admin <- allocateParty "accept-admin"
+  sender <- allocateParty "accept-sender"
+  receiver <- allocateParty "accept-receiver"
+  (instrumentId, stateCid, emitterCid) <-
+    createInstructionContext admin False Set.empty
+  now <- getTime
+  let executeBefore = addRelTime now (seconds 60)
+  firstCid <- createLockedHolding admin sender 20.0 instrumentId receiver executeBefore
+  secondCid <- createLockedHolding admin sender 25.0 instrumentId receiver executeBefore
+  let transfer =
+        pendingAcceptTransfer sender receiver instrumentId 30.0 now [firstCid, secondCid]
+  (instructionCid, instructionIfaceCid) <-
+    createInstruction admin sender instrumentId transfer [firstCid, secondCid]
+  submitters <-
+    discloseInstruction admin receiver stateCid emitterCid [firstCid, secondCid]
+  let extraArgs = commandExtraArgs "accept-id"
+  (result, tree) <-
+    exerciseAccept submitters [receiver] extraArgs instructionIfaceCid
+
+  None <- queryContractId sender instructionCid
+  None <- queryContractId sender firstCid
+  None <- queryContractId sender secondCid
+  [(receiverCid, receiverHolding)] <- query @CircleStablecoinHolding receiver
+  receiverHolding === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount receiver
+    amount = 30.0
+    lock = None
+  [(changeCid, change)] <- query @CircleStablecoinHolding sender
+  change === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount sender
+    amount = 15.0
+    lock = None
+  result.meta === transferResultMeta sender receiver extraArgs.meta
+  result.output === TransferInstructionV2.TransferInstructionResult_Completed with
+    receiverHoldingCids = [toInterfaceContractId receiverCid]
+  result.senderChangeCids === [toInterfaceContractId changeCid]
+  [senderChange, receiverChange] <- pure (holdingsChangeEvents tree)
+  assertMovementObservers senderChange
+  assertMovementObservers receiverChange
+  senderChange.inputHoldingCids ===
+    [toInterfaceContractId firstCid, toInterfaceContractId secondCid]
+  senderChange.outputHoldingCids === [toInterfaceContractId changeCid]
+  receiverChange.inputHoldingCids === []
+  receiverChange.outputHoldingCids === [toInterfaceContractId receiverCid]
+  pure ()
+
+-- | Exact-amount Accept creates no sender change.
+test_transfer_instruction_accept_completes_exact : Script ()
+test_transfer_instruction_accept_completes_exact = script do
+  admin <- allocateParty "accept-exact-admin"
+  sender <- allocateParty "accept-exact-sender"
+  receiver <- allocateParty "accept-exact-receiver"
+  (instrumentId, stateCid, emitterCid) <-
+    createInstructionContext admin False Set.empty
+  now <- getTime
+  holdingCid <-
+    createLockedHolding admin sender 10.0 instrumentId receiver
+      (addRelTime now (seconds 60))
+  let transfer =
+        pendingAcceptTransfer sender receiver instrumentId 10.0 now [holdingCid]
+  (instructionCid, instructionIfaceCid) <-
+    createInstruction admin sender instrumentId transfer [holdingCid]
+  submitters <- discloseInstruction admin receiver stateCid emitterCid [holdingCid]
+  (result, tree) <-
+    exerciseAccept submitters [receiver] emptyExtraArgs instructionIfaceCid
+
+  None <- queryContractId sender instructionCid
+  None <- queryContractId sender holdingCid
+  [] <- query @CircleStablecoinHolding sender
+  [(receiverCid, receiverHolding)] <- query @CircleStablecoinHolding receiver
+  receiverHolding.amount === 10.0
+  result.senderChangeCids === []
+  result.output === TransferInstructionV2.TransferInstructionResult_Completed with
+    receiverHoldingCids = [toInterfaceContractId receiverCid]
+  [senderChange, receiverChange] <- pure (holdingsChangeEvents tree)
+  senderChange.outputHoldingCids === []
+  receiverChange.outputHoldingCids === [toInterfaceContractId receiverCid]
+  pure ()
+
+-- | Accept rejects an unlocked input and preserves pending state.
+test_transfer_instruction_accept_rejects_unlocked_inputs : Script ()
+test_transfer_instruction_accept_rejects_unlocked_inputs = script do
+  admin <- allocateParty "accept-unlocked-admin"
+  sender <- allocateParty "accept-unlocked-sender"
+  receiver <- allocateParty "accept-unlocked-receiver"
+  (instrumentId, stateCid, emitterCid) <-
+    createInstructionContext admin False Set.empty
+  now <- getTime
+  holdingCid <- createHoldingWith admin sender 10.0 instrumentId None
+  let transfer =
+        pendingAcceptTransfer sender receiver instrumentId 10.0 now [holdingCid]
+  (instructionCid, instructionIfaceCid) <-
+    createInstruction admin sender instrumentId transfer [holdingCid]
+  submitters <- discloseInstruction admin receiver stateCid emitterCid [holdingCid]
+  mustFailAccept submitters [receiver] instructionIfaceCid
+  Some _ <- queryContractId sender instructionCid
+  Some _ <- queryContractId sender holdingCid
+  [] <- query @CircleStablecoinHolding receiver
+  pure ()
+
+-- | Accept may consume an input whose lock has expired.
+test_transfer_instruction_accept_supports_expired_lock_inputs : Script ()
+test_transfer_instruction_accept_supports_expired_lock_inputs = script do
+  admin <- allocateParty "accept-expired-lock-admin"
+  sender <- allocateParty "accept-expired-lock-sender"
+  receiver <- allocateParty "accept-expired-lock-receiver"
+  (instrumentId, stateCid, emitterCid) <-
+    createInstructionContext admin False Set.empty
+  now <- getTime
+  holdingCid <- createHoldingWith admin sender 10.0 instrumentId $ Some HoldingV2.Lock with
+    holders = [sender]
+    expiresAt = Some now
+    expiresAfter = None
+    context = Some "expired transfer lock"
+  let transfer =
+        pendingAcceptTransfer sender receiver instrumentId 10.0 now [holdingCid]
+  (instructionCid, instructionIfaceCid) <-
+    createInstruction admin sender instrumentId transfer [holdingCid]
+  submitters <- discloseInstruction admin receiver stateCid emitterCid [holdingCid]
+  (result, _) <-
+    exerciseAccept submitters [receiver] emptyExtraArgs instructionIfaceCid
+
+  None <- queryContractId sender instructionCid
+  None <- queryContractId sender holdingCid
+  [(receiverCid, receiverHolding)] <- query @CircleStablecoinHolding receiver
+  receiverHolding.amount === 10.0
+  result.senderChangeCids === []
+  result.output === TransferInstructionV2.TransferInstructionResult_Completed with
+    receiverHoldingCids = [toInterfaceContractId receiverCid]
+  pure ()
+
+-- | A missing event emitter rolls back settlement and preserves pending state.
+test_transfer_instruction_accept_requires_event_emitter : Script ()
+test_transfer_instruction_accept_requires_event_emitter = script do
+  admin <- allocateParty "accept-no-emitter-admin"
+  sender <- allocateParty "accept-no-emitter-sender"
+  receiver <- allocateParty "accept-no-emitter-receiver"
+  (instrumentId, stateCid, emitterCid) <-
+    createInstructionContext admin False Set.empty
+  now <- getTime
+  holdingCid <-
+    createLockedHolding admin sender 10.0 instrumentId receiver
+      (addRelTime now (seconds 60))
+  let transfer =
+        pendingAcceptTransfer sender receiver instrumentId 10.0 now [holdingCid]
+  (instructionCid, instructionIfaceCid) <-
+    createInstruction admin sender instrumentId transfer [holdingCid]
+  stateDisclosure <- requireDisclosure admin stateCid
+  holdingDisclosure <- requireDisclosure admin holdingCid
+  submit admin $ archiveCmd emitterCid
+  let submitters =
+        actAs receiver
+          <> disclose stateDisclosure
+          <> disclose holdingDisclosure
+  mustFailAccept submitters [receiver] instructionIfaceCid
+  Some _ <- queryContractId sender instructionCid
+  Some _ <- queryContractId sender holdingCid
+  [] <- query @CircleStablecoinHolding receiver
+  pure ()
+
+-- | Paused, blocklisted, and expired Accept attempts preserve pending state.
+test_transfer_instruction_accept_revalidates : Script ()
+test_transfer_instruction_accept_revalidates = script do
+  pausedAdmin <- allocateParty "accept-paused-admin"
+  pausedSender <- allocateParty "accept-paused-sender"
+  pausedReceiver <- allocateParty "accept-paused-receiver"
+  (pausedInstrumentId, pausedStateCid, pausedEmitterCid) <-
+    createInstructionContext pausedAdmin True Set.empty
+  now <- getTime
+  pausedHolding <-
+    createLockedHolding pausedAdmin pausedSender 10.0 pausedInstrumentId pausedReceiver
+      (addRelTime now (seconds 60))
+  let pausedTransfer =
+        pendingAcceptTransfer pausedSender pausedReceiver pausedInstrumentId 10.0 now
+          [pausedHolding]
+  (pausedInstructionCid, pausedIfaceCid) <-
+    createInstruction pausedAdmin pausedSender pausedInstrumentId pausedTransfer
+      [pausedHolding]
+  pausedSubmitters <-
+    discloseInstruction pausedAdmin pausedReceiver pausedStateCid pausedEmitterCid
+      [pausedHolding]
+  mustFailAccept pausedSubmitters [pausedReceiver] pausedIfaceCid
+  Some _ <- queryContractId pausedSender pausedInstructionCid
+  Some _ <- queryContractId pausedSender pausedHolding
+
+  senderBlockedAdmin <- allocateParty "accept-sender-blocked-admin"
+  blockedSender <- allocateParty "accept-blocked-sender"
+  senderBlockedReceiver <- allocateParty "accept-sender-blocked-receiver"
+  (senderBlockedInstrumentId, senderBlockedStateCid, senderBlockedEmitterCid) <-
+    createInstructionContext senderBlockedAdmin False (Set.singleton blockedSender)
+  senderBlockedHolding <-
+    createLockedHolding senderBlockedAdmin blockedSender 10.0 senderBlockedInstrumentId
+      senderBlockedReceiver (addRelTime now (seconds 60))
+  let senderBlockedTransfer =
+        pendingAcceptTransfer blockedSender senderBlockedReceiver senderBlockedInstrumentId
+          10.0 now [senderBlockedHolding]
+  (senderBlockedInstructionCid, senderBlockedIfaceCid) <-
+    createInstruction senderBlockedAdmin blockedSender senderBlockedInstrumentId
+      senderBlockedTransfer [senderBlockedHolding]
+  senderBlockedSubmitters <-
+    discloseInstruction senderBlockedAdmin senderBlockedReceiver senderBlockedStateCid
+      senderBlockedEmitterCid [senderBlockedHolding]
+  mustFailAccept senderBlockedSubmitters [senderBlockedReceiver] senderBlockedIfaceCid
+  Some _ <- queryContractId blockedSender senderBlockedInstructionCid
+  Some _ <- queryContractId blockedSender senderBlockedHolding
+
+  receiverBlockedAdmin <- allocateParty "accept-receiver-blocked-admin"
+  receiverBlockedSender <- allocateParty "accept-receiver-blocked-sender"
+  blockedReceiver <- allocateParty "accept-blocked-receiver"
+  (receiverBlockedInstrumentId, receiverBlockedStateCid, receiverBlockedEmitterCid) <-
+    createInstructionContext receiverBlockedAdmin False (Set.singleton blockedReceiver)
+  receiverBlockedHolding <-
+    createLockedHolding receiverBlockedAdmin receiverBlockedSender 10.0
+      receiverBlockedInstrumentId blockedReceiver (addRelTime now (seconds 60))
+  let receiverBlockedTransfer =
+        pendingAcceptTransfer receiverBlockedSender blockedReceiver
+          receiverBlockedInstrumentId 10.0 now [receiverBlockedHolding]
+  (receiverBlockedInstructionCid, receiverBlockedIfaceCid) <-
+    createInstruction receiverBlockedAdmin receiverBlockedSender
+      receiverBlockedInstrumentId receiverBlockedTransfer [receiverBlockedHolding]
+  receiverBlockedSubmitters <-
+    discloseInstruction receiverBlockedAdmin blockedReceiver receiverBlockedStateCid
+      receiverBlockedEmitterCid [receiverBlockedHolding]
+  mustFailAccept receiverBlockedSubmitters [blockedReceiver] receiverBlockedIfaceCid
+  Some _ <- queryContractId receiverBlockedSender receiverBlockedInstructionCid
+  Some _ <- queryContractId receiverBlockedSender receiverBlockedHolding
+
+  expiredAdmin <- allocateParty "accept-expired-admin"
+  expiredSender <- allocateParty "accept-expired-sender"
+  expiredReceiver <- allocateParty "accept-expired-receiver"
+  (expiredInstrumentId, expiredStateCid, expiredEmitterCid) <-
+    createInstructionContext expiredAdmin False Set.empty
+  expiredHolding <-
+    createLockedHolding expiredAdmin expiredSender 10.0 expiredInstrumentId expiredReceiver
+      (addRelTime now (seconds 60))
+  let expiredTransfer =
+        pendingAcceptTransfer expiredSender expiredReceiver expiredInstrumentId 10.0 now
+          [expiredHolding]
+  (expiredInstructionCid, expiredIfaceCid) <-
+    createInstruction expiredAdmin expiredSender expiredInstrumentId expiredTransfer
+      [expiredHolding]
+  expiredSubmitters <-
+    discloseInstruction expiredAdmin expiredReceiver expiredStateCid expiredEmitterCid
+      [expiredHolding]
+  setTime (addRelTime now (seconds 61))
+  mustFailAccept expiredSubmitters [expiredReceiver] expiredIfaceCid
+  Some _ <- queryContractId expiredSender expiredInstructionCid
+  Some _ <- queryContractId expiredSender expiredHolding
+  pure ()
+
+-- | Accept requires exactly the receiver actor.
+test_transfer_instruction_accept_rejects_unauthorized_actors : Script ()
+test_transfer_instruction_accept_rejects_unauthorized_actors = script do
+  admin <- allocateParty "accept-unauth-admin"
+  sender <- allocateParty "accept-unauth-sender"
+  receiver <- allocateParty "accept-unauth-receiver"
+  outsider <- allocateParty "accept-unauth-outsider"
+  (instrumentId, stateCid, emitterCid) <-
+    createInstructionContext admin False Set.empty
+  now <- getTime
+  holdingCid <-
+    createLockedHolding admin sender 10.0 instrumentId receiver
+      (addRelTime now (seconds 60))
+  let transfer =
+        pendingAcceptTransfer sender receiver instrumentId 10.0 now [holdingCid]
+  (instructionCid, instructionIfaceCid) <-
+    createInstruction admin sender instrumentId transfer [holdingCid]
+  senderSubmitters <- discloseInstruction admin sender stateCid emitterCid [holdingCid]
+  adminSubmitters <- discloseInstruction admin admin stateCid emitterCid [holdingCid]
+  outsiderSubmitters <- discloseInstruction admin outsider stateCid emitterCid [holdingCid]
+  receiverSubmitters <-
+    discloseInstruction admin receiver stateCid emitterCid [holdingCid]
+  mustFailAccept senderSubmitters [sender] instructionIfaceCid
+  mustFailAccept adminSubmitters [admin] instructionIfaceCid
+  mustFailAccept outsiderSubmitters [outsider] instructionIfaceCid
+  mustFailAccept receiverSubmitters [] instructionIfaceCid
+  mustFailAccept receiverSubmitters [sender] instructionIfaceCid
+  mustFailAccept receiverSubmitters [outsider] instructionIfaceCid
+  mustFailAccept receiverSubmitters [receiver, outsider] instructionIfaceCid
+  Some _ <- queryContractId sender instructionCid
+  Some _ <- queryContractId sender holdingCid
+  [] <- query @CircleStablecoinHolding receiver
+  pure ()
+
+-- | Invalid input ownership, instrument, or balance preserves state.
+test_transfer_instruction_accept_rejects_invalid_inputs : Script ()
+test_transfer_instruction_accept_rejects_invalid_inputs = script do
+  underfundedAdmin <- allocateParty "accept-underfunded-admin"
+  underfundedSender <- allocateParty "accept-underfunded-sender"
+  underfundedReceiver <- allocateParty "accept-underfunded-receiver"
+  (underfundedInstrumentId, underfundedStateCid, underfundedEmitterCid) <-
+    createInstructionContext underfundedAdmin False Set.empty
+  now <- getTime
+  underfundedHolding <-
+    createLockedHolding underfundedAdmin underfundedSender 10.0 underfundedInstrumentId
+      underfundedReceiver (addRelTime now (seconds 60))
+  let underfundedTransfer =
+        pendingAcceptTransfer underfundedSender underfundedReceiver underfundedInstrumentId
+          25.0 now [underfundedHolding]
+  (underfundedInstructionCid, underfundedIfaceCid) <-
+    createInstruction underfundedAdmin underfundedSender underfundedInstrumentId
+      underfundedTransfer [underfundedHolding]
+  underfundedSubmitters <-
+    discloseInstruction underfundedAdmin underfundedReceiver underfundedStateCid
+      underfundedEmitterCid [underfundedHolding]
+  mustFailAccept underfundedSubmitters [underfundedReceiver] underfundedIfaceCid
+  Some _ <- queryContractId underfundedSender underfundedInstructionCid
+  Some _ <- queryContractId underfundedSender underfundedHolding
+
+  foreignAdmin <- allocateParty "accept-foreign-admin"
+  foreignSender <- allocateParty "accept-foreign-sender"
+  foreignReceiver <- allocateParty "accept-foreign-receiver"
+  foreignOther <- allocateParty "accept-foreign-other"
+  (foreignInstrumentId, foreignStateCid, foreignEmitterCid) <-
+    createInstructionContext foreignAdmin False Set.empty
+  foreignHolding <-
+    createLockedHolding foreignAdmin foreignOther 10.0 foreignInstrumentId foreignReceiver
+      (addRelTime now (seconds 60))
+  let foreignTransfer =
+        pendingAcceptTransfer foreignSender foreignReceiver foreignInstrumentId 10.0 now
+          [foreignHolding]
+  (foreignInstructionCid, foreignIfaceCid) <-
+    createInstruction foreignAdmin foreignSender foreignInstrumentId foreignTransfer
+      [foreignHolding]
+  foreignSubmitters <-
+    discloseInstruction foreignAdmin foreignReceiver foreignStateCid foreignEmitterCid
+      [foreignHolding]
+  mustFailAccept foreignSubmitters [foreignReceiver] foreignIfaceCid
+  Some _ <- queryContractId foreignSender foreignInstructionCid
+  Some _ <- queryContractId foreignOther foreignHolding
+
+  wrongInstrumentAdmin <- allocateParty "accept-wrong-instrument-admin"
+  wrongInstrumentSender <- allocateParty "accept-wrong-instrument-sender"
+  wrongInstrumentReceiver <- allocateParty "accept-wrong-instrument-receiver"
+  (wrongInstrumentId, wrongInstrumentStateCid, wrongInstrumentEmitterCid) <-
+    createInstructionContext wrongInstrumentAdmin False Set.empty
+  let eurc = HoldingV2.InstrumentId with admin = wrongInstrumentAdmin; id = "EURC"
+  wrongInstrumentHolding <-
+    createLockedHolding wrongInstrumentAdmin wrongInstrumentSender 10.0 eurc
+      wrongInstrumentReceiver (addRelTime now (seconds 60))
+  let wrongInstrumentTransfer =
+        pendingAcceptTransfer wrongInstrumentSender wrongInstrumentReceiver wrongInstrumentId
+          10.0 now [wrongInstrumentHolding]
+  (wrongInstrumentInstructionCid, wrongInstrumentIfaceCid) <-
+    createInstruction wrongInstrumentAdmin wrongInstrumentSender wrongInstrumentId
+      wrongInstrumentTransfer [wrongInstrumentHolding]
+  wrongInstrumentSubmitters <-
+    discloseInstruction wrongInstrumentAdmin wrongInstrumentReceiver wrongInstrumentStateCid
+      wrongInstrumentEmitterCid [wrongInstrumentHolding]
+  mustFailAccept wrongInstrumentSubmitters [wrongInstrumentReceiver] wrongInstrumentIfaceCid
+  Some _ <- queryContractId wrongInstrumentSender wrongInstrumentInstructionCid
+  Some _ <- queryContractId wrongInstrumentSender wrongInstrumentHolding
+  pure ()

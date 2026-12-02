@@ -1,0 +1,424 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Burn-path tests for CIP-0112 `TransferFactory_Transfer` — the branch
+-- taken when `receiver = burnAccount`.
+module Circle.Stablecoin.Test.TransferFactory.Burn where
+
+import DA.Assert ((===))
+import DA.Date (Month(..), date)
+import DA.Set qualified as Set
+import DA.Time (time)
+import Daml.Script
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Instrument.MinterState
+import Circle.Stablecoin.Test.Common (
+    burnResultMeta,
+    emptyExtraArgs,
+    submitMustFailWithMessage,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Circle.Stablecoin.Test.TransferFactory.Common
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (basicAccount)
+
+test_transfer_factory_burn_with_change : Script ()
+test_transfer_factory_burn_with_change = script do
+  admin <- allocateParty "direct-burn-admin"
+  sender <- allocateParty "direct-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 70.0
+  (result, tree) <- exerciseBurnTree admin sender factoryCid [inputCid] 40.0
+  result.meta === burnResultMeta usdcMetadata
+  result.output === TransferInstructionV2.TransferInstructionResult_Completed with
+    receiverHoldingCids = []
+  [changeInterfaceCid] <- pure result.senderChangeCids
+  let changeCid = fromInterfaceContractId @CircleStablecoinHolding changeInterfaceCid
+  Some change <- queryContractId sender changeCid
+  change.account === basicAccount sender
+  change.amount === 30.0
+  change.lock === None
+  None <- queryContractId sender inputCid
+  assertSupply admin 60.0
+  -- The event MUST include the change holding as an output (CIP-0112), so
+  -- downstream monitors see the residual credited to the sender rather than
+  -- 70 disappearing against a 40 burn.
+  assertHoldingsChange
+    tree
+    (burnHoldingsChange
+      admin
+      sender
+      [toInterfaceContractId inputCid]
+      40.0
+      usdcMetadata
+      [changeInterfaceCid])
+
+-- | Multi-input burn with change: two 30 + 40 inputs, burn 50, expect one
+-- event listing both inputs and the single 20 change holding.
+test_transfer_factory_burn_multi_input_with_change : Script ()
+test_transfer_factory_burn_multi_input_with_change = script do
+  admin <- allocateParty "multi-change-burn-admin"
+  sender <- allocateParty "multi-change-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  firstCid <- createHolding admin sender 30.0
+  secondCid <- createHolding admin sender 40.0
+  (result, tree) <-
+    exerciseBurnTree admin sender factoryCid [firstCid, secondCid] 50.0
+  [changeInterfaceCid] <- pure result.senderChangeCids
+  let changeCid = fromInterfaceContractId @CircleStablecoinHolding changeInterfaceCid
+  Some change <- queryContractId sender changeCid
+  change.amount === 20.0
+  change.lock === None
+  None <- queryContractId sender firstCid
+  None <- queryContractId sender secondCid
+  assertSupply admin 50.0
+  assertHoldingsChange
+    tree
+    (burnHoldingsChange
+      admin
+      sender
+      [ toInterfaceContractId firstCid
+      , toInterfaceContractId secondCid
+      ]
+      50.0
+      usdcMetadata
+      [changeInterfaceCid])
+
+-- | Burning the full input amount returns no change and emits one logBurn event.
+test_transfer_factory_burn_exact_amount : Script ()
+test_transfer_factory_burn_exact_amount = script do
+  admin <- allocateParty "exact-burn-admin"
+  sender <- allocateParty "exact-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  (result, tree) <- exerciseBurnTree admin sender factoryCid [inputCid] 40.0
+  result.meta === burnResultMeta usdcMetadata
+  result.senderChangeCids === []
+  assertHoldingsChange
+    tree
+    (burnHoldingsChange
+      admin
+      sender
+      [toInterfaceContractId inputCid]
+      40.0
+      usdcMetadata
+      [])
+  None <- queryContractId sender inputCid
+  [] <- query @CircleStablecoinHolding sender
+  assertSupply admin 60.0
+
+-- | Multiple unlocked sender UTXOs can fund one burn.
+test_transfer_factory_burn_multiple_inputs : Script ()
+test_transfer_factory_burn_multiple_inputs = script do
+  admin <- allocateParty "multi-input-burn-admin"
+  sender <- allocateParty "multi-input-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  firstCid <- createHolding admin sender 25.0
+  secondCid <- createHolding admin sender 25.0
+  result <- exerciseBurn admin sender factoryCid [firstCid, secondCid] 40.0
+  [changeInterfaceCid] <- pure result.senderChangeCids
+  let changeCid = fromInterfaceContractId @CircleStablecoinHolding changeInterfaceCid
+  Some change <- queryContractId sender changeCid
+  change.amount === 10.0
+  None <- queryContractId sender firstCid
+  None <- queryContractId sender secondCid
+  assertSupply admin 60.0
+
+-- | Repeated burns can spend change UTXOs until the sender's holdings are gone.
+test_transfer_factory_burn_sequential_depletion : Script ()
+test_transfer_factory_burn_sequential_depletion = script do
+  admin <- allocateParty "depletion-burn-admin"
+  sender <- allocateParty "depletion-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 15.0
+  firstCid <- createHolding admin sender 15.0
+  first <- exerciseBurn admin sender factoryCid [firstCid] 5.0
+  [firstChange] <- pure first.senderChangeCids
+  second <-
+    exerciseBurn admin sender factoryCid
+      [fromInterfaceContractId @CircleStablecoinHolding firstChange] 4.0
+  [secondChange] <- pure second.senderChangeCids
+  third <-
+    exerciseBurn admin sender factoryCid
+      [fromInterfaceContractId @CircleStablecoinHolding secondChange] 3.0
+  [thirdChange] <- pure third.senderChangeCids
+  fourth <-
+    exerciseBurn admin sender factoryCid
+      [fromInterfaceContractId @CircleStablecoinHolding thirdChange] 2.0
+  [fourthChange] <- pure fourth.senderChangeCids
+  lastResult <-
+    exerciseBurn admin sender factoryCid
+      [fromInterfaceContractId @CircleStablecoinHolding fourthChange] 1.0
+  lastResult.senderChangeCids === []
+  [] <- query @CircleStablecoinHolding sender
+  assertSupply admin 0.0
+
+-- | Paused instruments reject a burn before consuming its funding holding.
+test_transfer_factory_burn_rejects_paused : Script ()
+test_transfer_factory_burn_rejects_paused = script do
+  admin <- allocateParty "paused-burn-admin"
+  sender <- allocateParty "paused-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender True Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  mustFailBurn admin sender factoryCid [inputCid] 40.0
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | Blocklisted senders cannot burn their holdings.
+test_transfer_factory_burn_rejects_blocklisted_sender : Script ()
+test_transfer_factory_burn_rejects_blocklisted_sender = script do
+  admin <- allocateParty "blocklisted-burn-admin"
+  sender <- allocateParty "blocklisted-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False (Set.singleton sender) (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  mustFailBurn admin sender factoryCid [inputCid] 40.0
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | Burns reject insufficient input amounts without archiving the input.
+test_transfer_factory_burn_rejects_insufficient_holdings : Script ()
+test_transfer_factory_burn_rejects_insufficient_holdings = script do
+  admin <- allocateParty "insufficient-burn-admin"
+  sender <- allocateParty "insufficient-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 30.0
+  mustFailBurn admin sender factoryCid [inputCid] 40.0
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | Burns reject a duplicate inputHoldingCids entry with the uniqueness message.
+test_transfer_factory_burn_rejects_duplicate_inputs : Script ()
+test_transfer_factory_burn_rejects_duplicate_inputs = script do
+  admin <- allocateParty "duplicate-inputs-burn-admin"
+  sender <- allocateParty "duplicate-inputs-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  submitMustFailWithMessage
+    "burn input holdings must be unique"
+    (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = burnTransfer admin sender [inputCid, inputCid] 40.0
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | A sender must be in `enabledMinters` to use the burn flow. The minter
+-- state contract alone does not authorize a burn: the set is the register.
+test_transfer_factory_burn_rejects_unregistered_minter : Script ()
+test_transfer_factory_burn_rejects_unregistered_minter = script do
+  admin <- allocateParty "unregistered-burn-admin"
+  sender <- allocateParty "unregistered-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty Set.empty 100.0
+  Some _ <-
+    queryByKey @CircleStablecoinMinterState admin (usdcInstrumentId admin, sender)
+  inputCid <- createHolding admin sender 40.0
+  mustFailBurnWithMessage "burn sender is not a registered minter"
+    admin sender factoryCid [inputCid] 40.0
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | An enabled minter whose keyed allowance state was archived outside the
+-- intent flow cannot burn: the membership assert passes and the fetch aborts.
+test_transfer_factory_burn_rejects_enabled_minter_without_state : Script ()
+test_transfer_factory_burn_rejects_enabled_minter_without_state = script do
+  admin <- allocateParty "stateless-burn-admin"
+  sender <- allocateParty "stateless-burn-sender"
+  let instrumentId = usdcInstrumentId admin
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  Some (minterStateCid, _) <-
+    queryByKey @CircleStablecoinMinterState admin (instrumentId, sender)
+  submit admin $ archiveCmd minterStateCid
+  inputCid <- createHolding admin sender 40.0
+  mustFailBurnWithMessage "Could not find contract with given key"
+    admin sender factoryCid [inputCid] 40.0
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | Expired requests satisfy the V2 factory contract by failing atomically.
+test_transfer_factory_burn_rejects_expired_request : Script ()
+test_transfer_factory_burn_rejects_expired_request = script do
+  admin <- allocateParty "expired-burn-admin"
+  sender <- allocateParty "expired-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  let expiredTransfer = (burnTransfer admin sender [inputCid] 40.0) with
+        executeBefore = time (date 1969 Dec 31) 23 59 59
+  submitMustFail (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = expiredTransfer
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | A request timestamp in the future is rejected before consuming holdings.
+test_transfer_factory_burn_rejects_future_requested_at : Script ()
+test_transfer_factory_burn_rejects_future_requested_at = script do
+  admin <- allocateParty "future-requested-at-burn-admin"
+  sender <- allocateParty "future-requested-at-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  let futureTransfer = (burnTransfer admin sender [inputCid] 40.0) with
+        requestedAt = time (date 2100 Jan 1) 0 0 0
+  submitMustFail (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = futureTransfer
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | Non-positive burn amounts are rejected before consuming holdings.
+test_transfer_factory_burn_rejects_zero_amount : Script ()
+test_transfer_factory_burn_rejects_zero_amount = script do
+  admin <- allocateParty "zero-burn-admin"
+  sender <- allocateParty "zero-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  mustFailBurn admin sender factoryCid [inputCid] 0.0
+  Some _ <- queryContractId sender inputCid
+  mustFailBurn admin sender factoryCid [inputCid] (-1.0)
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | The V2 factory requires the sender to be the sole actor.
+test_transfer_factory_burn_rejects_wrong_actors : Script ()
+test_transfer_factory_burn_rejects_wrong_actors = script do
+  admin <- allocateParty "wrong-actors-burn-admin"
+  sender <- allocateParty "wrong-actors-burn-sender"
+  other <- allocateParty "wrong-actors-burn-other"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  submitMustFail (actAs admin <> actAs sender <> actAs other) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = burnTransfer admin sender [inputCid] 40.0
+        actors = [sender, other]
+        extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | Burn succeeds when minter allowance is zero; allowance is decremented only
+-- on mint, not on burn. The sender still needs a live
+-- `MinterState` (checked by `"burn sender is not a registered minter"`) but
+-- the applier never reads or updates its `allowance`.
+test_burn_succeeds_when_minter_allowance_is_zero : Script ()
+test_burn_succeeds_when_minter_allowance_is_zero = script do
+  admin <- allocateParty "zero-allowance-burn-admin"
+  sender <- allocateParty "zero-allowance-burn-sender"
+  -- `createBurnInfrastructure` initialises the minter-state allowance to 0.0.
+  (factoryCid, _, _) <- createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  _ <- exerciseBurn admin sender factoryCid [inputCid] 40.0
+  assertAllowanceAndSupply admin sender 0.0 60.0
+
+-- | Empty input lists cannot fund a positive burn.
+test_transfer_factory_burn_rejects_empty_inputs : Script ()
+test_transfer_factory_burn_rejects_empty_inputs = script do
+  admin <- allocateParty "empty-input-burn-admin"
+  sender <- allocateParty "empty-input-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  mustFailBurn admin sender factoryCid [] 40.0
+
+-- | Locked holdings cannot be burned.
+test_transfer_factory_burn_rejects_locked_holding : Script ()
+test_transfer_factory_burn_rejects_locked_holding = script do
+  admin <- allocateParty "locked-burn-admin"
+  sender <- allocateParty "locked-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  let lock = Some HoldingV2.Lock with
+        holders = [sender]
+        expiresAt = None
+        expiresAfter = None
+        context = Some "allocation"
+  inputCid <-
+    createHoldingWith admin sender 40.0 (usdcInstrumentId admin) lock
+  mustFailBurn admin sender factoryCid [inputCid] 40.0
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | A minter cannot burn another party's holdings.
+test_transfer_factory_burn_rejects_foreign_holding : Script ()
+test_transfer_factory_burn_rejects_foreign_holding = script do
+  admin <- allocateParty "foreign-burn-admin"
+  sender <- allocateParty "foreign-burn-sender"
+  other <- allocateParty "foreign-burn-other"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin other 40.0
+  mustFailBurn admin sender factoryCid [inputCid] 40.0
+  Some _ <- queryContractId other inputCid
+  pure ()
+
+-- | The transfer's instrument must match the factory even if the holding does.
+test_transfer_factory_burn_rejects_transfer_instrument_mismatch : Script ()
+test_transfer_factory_burn_rejects_transfer_instrument_mismatch = script do
+  admin <- allocateParty "transfer-instrument-burn-admin"
+  sender <- allocateParty "transfer-instrument-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  inputCid <- createHolding admin sender 40.0
+  let transfer = (burnTransfer admin sender [inputCid] 40.0) with
+        instrumentId = HoldingV2.InstrumentId with admin; id = "EURC"
+  submitMustFail (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender inputCid
+  pure ()
+
+-- | Holdings for a different instrument cannot fund a burn.
+test_transfer_factory_burn_rejects_wrong_instrument : Script ()
+test_transfer_factory_burn_rejects_wrong_instrument = script do
+  admin <- allocateParty "wrong-instrument-burn-admin"
+  sender <- allocateParty "wrong-instrument-burn-sender"
+  (factoryCid, _, _) <-
+    createBurnInfrastructure admin sender False Set.empty (Set.singleton sender) 100.0
+  let eurc = HoldingV2.InstrumentId with admin; id = "EURC"
+  inputCid <- createHoldingWith admin sender 40.0 eurc None
+  mustFailBurn admin sender factoryCid [inputCid] 40.0
+  Some _ <- queryContractId sender inputCid
+  pure ()

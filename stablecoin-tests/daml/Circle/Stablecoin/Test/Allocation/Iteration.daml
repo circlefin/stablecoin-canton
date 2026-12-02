@@ -1,0 +1,999 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Iterated allocation settlement: factory validators, rollover
+-- semantics, termination, and lifecycle interactions (Withdraw / Cancel /
+-- SettleBatch) on iterated allocations.
+module Circle.Stablecoin.Test.Allocation.Iteration where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_)
+import DA.Optional (isNone, isSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Allocation
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Allocation.Factory
+import Circle.Stablecoin.Test.Allocation.Common
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.TokenStandard.Utils (basicAccount)
+import Circle.Stablecoin.Test.Common (submitMustFailWithMessage)
+
+-- | Spec for a single-sender iterated allocation. Transfer leg = 10.0
+-- USDC (default), plus `iterFunding` reserved for the next iteration.
+-- `settlementDeadline` sits 1 year out so multiple 90-day `expiresAt`
+-- rollovers fit before the deadline cap kicks in.
+iteratedSpec :
+  AllocateFixture ->
+  Decimal ->
+  AllocationV2.AllocationSpecification
+iteratedSpec f iterFunding = (defaultSpec f) with
+  settlementDeadline = Some (addRelTime f.now (days 365))
+  nextIterationFunding =
+    Some (TextMap.fromList [(f.instrumentId.id, iterFunding)])
+
+-- | Allocate + return the funded iterated allocation. Sender funds
+-- `10.0 + iterFunding` up-front (the transfer leg + the reserved
+-- iteration funding).
+setupIteratedAllocation :
+  AllocateFixture ->
+  Decimal ->
+  Script (ContractId AllocationV2.Allocation)
+setupIteratedAllocation f iterFunding = do
+  fundingCid <- createFunding f (10.0 + iterFunding)
+  result <- submitAllocate f (iteratedSpec f iterFunding) [fundingCid]
+  expectCompleted result
+
+-- | Fetch the concrete `CircleStablecoinAllocation` behind an interface
+-- CID. Used to inspect stored fields like `numIterations` and `expiresAt`
+-- that don't project through the v2 view unchanged.
+fetchInner :
+  Party ->
+  ContractId AllocationV2.Allocation ->
+  Script CircleStablecoinAllocation
+fetchInner reader ifaceCid = do
+  Some inner <- queryContractId reader
+    (fromInterfaceContractId @CircleStablecoinAllocation ifaceCid)
+  pure inner
+
+-- | For every live `AllocationV2.Allocation` visible to `reader`, assert
+-- that each backing holding's lock expiry equals the allocation's
+-- `expiresAt`. Ports Splice's `checkAllocationsAndHoldingExpiryAgree`
+-- conformance sweep. Applied at the tail of iteration tests to catch
+-- any rollover site that forgets to align the two. Fails hard if any
+-- allocation view or backing holding is not visible — matches Splice's
+-- semantic so an invisible backing can't silently pass.
+checkAllocationsAndHoldingExpiryAgree : Party -> Script ()
+checkAllocationsAndHoldingExpiryAgree reader = do
+  allocs <- queryInterface @AllocationV2.Allocation reader
+  forA_ allocs $ \(_, mView) -> case mView of
+    None ->
+      assertFail "checkAllocationsAndHoldingExpiryAgree: allocation view not visible"
+    Some allocView ->
+      forA_ allocView.holdingCids $ \holdingCid -> do
+        mHolding <- queryInterfaceContractId @HoldingV2.Holding reader holdingCid
+        case mHolding of
+          None ->
+            assertFail "checkAllocationsAndHoldingExpiryAgree: backing holding not visible"
+          Some holdingView ->
+            assertMsg
+              ("lock.expiresAt must equal allocation.expiresAt (got "
+                <> show (fmap (.expiresAt) holdingView.lock)
+                <> " vs " <> show allocView.expiresAt <> ")")
+              (fmap (.expiresAt) holdingView.lock == Some allocView.expiresAt)
+
+-- | Submit `Allocation_Settle` with `nextIterationFunding = Some ...`.
+submitSettleRollover :
+  AllocateFixture ->
+  ContractId AllocationV2.Allocation ->
+  Decimal ->
+  Script AllocationV2.AllocationResult
+submitSettleRollover f allocationIfaceCid nextFunding =
+  submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding =
+        Some (TextMap.fromList [(f.instrumentId.id, nextFunding)])
+      extraArgs
+
+-- ============================================================================
+-- Factory-level validators
+-- ============================================================================
+
+-- | Multi-instrument `nextIterationFunding` is rejected at Allocate by
+-- `isValidAllocationSpecificationV2`, which requires every funding-map
+-- entry to key our instrument.
+test_iterated_allocate_rejects_multi_instrument : Script ()
+test_iterated_allocate_rejects_multi_instrument = script do
+  f <- setupAllocateFixture "iter-multi-instrument" False
+  fundingCid <- createFunding f 20.0
+  let badSpec = (defaultSpec f) with
+        settlementDeadline = Some (addRelTime f.now (seconds 300))
+        nextIterationFunding = Some $ TextMap.fromList
+          [ (f.instrumentId.id, 5.0)
+          , ("EURC", 5.0)
+          ]
+  submitAllocateMustFailWithMessage "invalid allocation specification" f
+    badSpec [fundingCid]
+
+-- | Wrong instrument key (single-entry map, not our instrument) is
+-- rejected at Allocate by the same spec validator.
+test_iterated_allocate_rejects_wrong_instrument_key : Script ()
+test_iterated_allocate_rejects_wrong_instrument_key = script do
+  f <- setupAllocateFixture "iter-wrong-instrument" False
+  fundingCid <- createFunding f 20.0
+  let badSpec = (defaultSpec f) with
+        settlementDeadline = Some (addRelTime f.now (seconds 300))
+        nextIterationFunding =
+          Some (TextMap.fromList [("EURC", 5.0)])
+  submitAllocateMustFailWithMessage "invalid allocation specification" f
+    badSpec [fundingCid]
+
+-- | Non-positive amounts are rejected (Splice's shared
+-- `validateNextIterationArgs`).
+test_iterated_allocate_rejects_zero_amount : Script ()
+test_iterated_allocate_rejects_zero_amount = script do
+  f <- setupAllocateFixture "iter-zero-amount" False
+  fundingCid <- createFunding f 20.0
+  let badSpec = (defaultSpec f) with
+        settlementDeadline = Some (addRelTime f.now (seconds 300))
+        nextIterationFunding =
+          Some (TextMap.fromList [(f.instrumentId.id, 0.0)])
+  submitAllocateMustFail f badSpec [fundingCid]
+
+-- | Direct-Allocate underfund guard: inputs must cover the transfer legs
+-- AND the reserved next-iteration funding, else the caller could mint the
+-- reserved amount for free by later Withdrawing the locked backing.
+-- 10.0 transfer leg + 5.0 iteration funding = 15.0 required; funding only
+-- 10.0 must fail.
+test_iterated_allocate_rejects_underfunded_inputs : Script ()
+test_iterated_allocate_rejects_underfunded_inputs = script do
+  f <- setupAllocateFixture "iter-underfunded" False
+  fundingCid <- createFunding f 10.0
+  submitAllocateMustFail f (iteratedSpec f 5.0) [fundingCid]
+
+-- | `directAllocate` must lock exactly `requiredBacking`, not every input.
+-- For a sender-only iterated spec with a 10.0 transfer leg + 5.0 reserved
+-- iteration funding, netCredit = -10.0 and funding = 5.0, so
+-- requiredBacking = 15.0. Inputs overfund by 5.0 so that locking the whole
+-- input would fail the change assertions.
+test_iterated_allocate_locks_required_backing : Script ()
+test_iterated_allocate_locks_required_backing = script do
+  f <- setupAllocateFixture "iter-allocate-backing" False
+  fundingCid <- createFunding f 20.0
+  result <- submitAllocate f (iteratedSpec f 5.0) [fundingCid]
+  allocationCid <- expectCompleted result
+  inner <- fetchInner f.admin allocationCid
+
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  let lockedHoldings = filter (\(_, h) -> isSome h.lock) authorizerHoldings
+      unlockedHoldings = filter (\(_, h) -> isNone h.lock) authorizerHoldings
+  (lockedCid, lockedHolding) <- case lockedHoldings of
+    [entry] -> pure entry
+    _ -> abort "expected exactly one locked backing holding"
+  (changeCid, changeHolding) <- case unlockedHoldings of
+    [entry] -> pure entry
+    _ -> abort "expected exactly one unlocked change holding"
+  lockedHolding.amount === 15.0
+  changeHolding.amount === 5.0
+  inner.holdingCids === [lockedCid]
+  TextMap.lookup f.instrumentId.id result.authorizerChangeCids ===
+    Some [toInterfaceContractId @HoldingV2.Holding changeCid]
+
+-- ============================================================================
+-- Basic rollover + termination
+-- ============================================================================
+
+-- | Settle an iterated allocation with `Some nextIterationFunding` → new
+-- allocation contract created, `numIterations` bumped, `transferLegSides`
+-- wiped, `expiresAt` refreshed, settlement carried unchanged.
+test_iterated_settle_rollover : Script ()
+test_iterated_settle_rollover = script do
+  f <- setupAllocateFixture "iter-rollover" False
+  origIface <- setupIteratedAllocation f 5.0
+  origInner <- fetchInner f.admin origIface
+  let origExpiresAt = origInner.expiresAt
+
+  result <- submitSettleRollover f origIface 5.0
+  nextIfaceCid <- case result.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected Settled + Some nextIterationAllocationCid"
+
+  nextInner <- fetchInner f.admin nextIfaceCid
+  nextInner.numIterations === 1
+  nextInner.allocation.transferLegSides === []
+  nextInner.allocation.nextIterationFunding
+    === Some (TextMap.fromList [(f.instrumentId.id, 5.0)])
+  nextInner.settlement === origInner.settlement
+  -- Refreshed `expiresAt` bumps by exactly `allocationIterationMaxTtl`,
+  -- capped at settlementDeadline. Our test fixture's deadline is far
+  -- enough out that the cap doesn't fire.
+  nextInner.expiresAt
+    === addRelTime origExpiresAt allocationIterationMaxTtl
+  checkAllocationsAndHoldingExpiryAgree f.admin
+
+-- | Settle an iterated allocation with `nextIterationFunding = None` →
+-- termination path; no new allocation contract, `nextIterationAllocationCid
+-- = None`, and the previously-reserved funding lands in the authorizer's
+-- payout Holding.
+test_iterated_settle_terminates : Script ()
+test_iterated_settle_terminates = script do
+  f <- setupAllocateFixture "iter-terminate" False
+  origIface <- setupIteratedAllocation f 5.0
+  result <- submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd origIface AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = None } ->
+      pure ()
+    _ -> assertFail "expected termination with nextIterationAllocationCid = None"
+  -- Authorizer's payout Holding = the 5.0 reserved iteration funding
+  -- (the 10.0 transfer leg was settled to the receiver; the reserved 5.0
+  -- returns to the sender).
+  case TextMap.lookup f.instrumentId.id result.authorizerHoldingCids of
+    Some [cidIface] -> do
+      let concreteCid = fromInterfaceContractId
+            @CircleStablecoinHolding cidIface
+      Some h <- queryContractId f.authorizer concreteCid
+      h.amount === 5.0
+    _ -> assertFail "expected one payout Holding under the instrument key"
+
+-- ============================================================================
+-- Pin gate on non-iterated allocations
+-- ============================================================================
+
+-- | A non-iterated allocation (created with `nextIterationFunding = None`)
+-- rejects `nextIterationFunding = Some` in `Allocation_Settle`.
+test_non_iterated_settle_rejects_rollover_arg : Script ()
+test_non_iterated_settle_rejects_rollover_arg = script do
+  f <- setupAllocateFixture "non-iter-reject-rollover" False
+  origIface <- setupSettleAllocation f (settleSpec f)
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd origIface AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding =
+        Some (TextMap.fromList [(f.instrumentId.id, 5.0)])
+      extraArgs
+
+-- ============================================================================
+-- Lifecycle: Withdraw / Cancel on iterated allocations
+-- ============================================================================
+
+-- | Withdraw on an iterated allocation returns *all* locked backing
+-- (transfer leg + reserved iteration funding).
+test_iterated_withdraw_returns_full_backing : Script ()
+test_iterated_withdraw_returns_full_backing = script do
+  f <- setupAllocateFixture "iter-withdraw" False
+  origIface <- setupIteratedAllocation f 5.0
+  result <- submit (actAs f.authorizer <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd origIface AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+  -- One recovered Holding sized to `10.0 + 5.0 = 15.0`.
+  case TextMap.lookup f.instrumentId.id result.authorizerHoldingCids of
+    Some [cidIface] -> do
+      let concreteCid = fromInterfaceContractId
+            @CircleStablecoinHolding cidIface
+      Some h <- queryContractId f.authorizer concreteCid
+      h.amount === 15.0
+    _ -> assertFail "expected one recovered Holding under the instrument key"
+
+-- | Executor Cancel on an iterated allocation similarly unlocks all
+-- reserved backing.
+test_iterated_cancel_returns_full_backing : Script ()
+test_iterated_cancel_returns_full_backing = script do
+  f <- setupAllocateFixture "iter-cancel" False
+  origIface <- setupIteratedAllocation f 5.0
+  result <- submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd origIface AllocationV2.Allocation_Cancel with
+      actors = [f.executor]
+      extraArgs
+  case TextMap.lookup f.instrumentId.id result.authorizerHoldingCids of
+    Some [cidIface] -> do
+      let concreteCid = fromInterfaceContractId
+            @CircleStablecoinHolding cidIface
+      Some h <- queryContractId f.authorizer concreteCid
+      h.amount === 15.0
+    _ -> assertFail "expected one recovered Holding under the instrument key"
+
+-- ============================================================================
+-- Multi-iteration + billing-refresh coverage
+-- ============================================================================
+
+-- | Two consecutive rollovers followed by termination:
+--
+--   iter 0: 10.0 transfer leg + 5.0 reserved  → settle rolls over
+--   iter 1: no legs + 5.0 reserved             → settle rolls over
+--   iter 2: no legs + 5.0 reserved             → settle terminates,
+--                                                 5.0 returned to sender
+--
+-- Verifies that `numIterations` advances 0 → 1 → 2, that the reserved
+-- backing carries across iterations unchanged, and that `transferLegSides`
+-- stays wiped after the first rollover.
+test_iterated_settle_rollover_multi_iteration : Script ()
+test_iterated_settle_rollover_multi_iteration = script do
+  f <- setupAllocateFixture "iter-multi" False
+  iter0 <- setupIteratedAllocation f 5.0
+
+  -- iter 0 → iter 1
+  r1 <- submitSettleRollover f iter0 5.0
+  iter1 <- case r1.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected Settled + Some next iteration after iter 0"
+  iter1Inner <- fetchInner f.admin iter1
+  iter1Inner.numIterations === 1
+  iter1Inner.allocation.transferLegSides === []
+  -- First rollover: originalAllocationCid seeds from iter0 (the consumed
+  -- allocation), so wallets can trace back to the chain's ancestor.
+  iter1Inner.originalAllocationCid === Some iter0
+
+  -- iter 1 → iter 2 (billing refresh: no legs, just funding rollover)
+  r2 <- submitSettleRollover f iter1 5.0
+  iter2 <- case r2.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected Settled + Some next iteration after iter 1"
+  iter2Inner <- fetchInner f.admin iter2
+  iter2Inner.numIterations === 2
+  iter2Inner.allocation.transferLegSides === []
+  iter2Inner.allocation.nextIterationFunding
+    === Some (TextMap.fromList [(f.instrumentId.id, 5.0)])
+  -- Subsequent rollover preserves the ancestor from the previous iteration —
+  -- iter2 points at iter0, not iter1. The whole chain shares one ancestor.
+  iter2Inner.originalAllocationCid === Some iter0
+
+  -- iter 2 → terminate; the 5.0 locked backing returns to the sender.
+  r3 <- submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd iter2 AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  case r3.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = None } ->
+      pure ()
+    _ -> assertFail "expected termination on iter 2"
+  case TextMap.lookup f.instrumentId.id r3.authorizerHoldingCids of
+    Some [cidIface] -> do
+      let concreteCid = fromInterfaceContractId
+            @CircleStablecoinHolding cidIface
+      Some h <- queryContractId f.authorizer concreteCid
+      h.amount === 5.0
+    _ -> assertFail "expected one payout Holding on termination"
+  -- No live iterated allocation remains after termination; the helper
+  -- passes vacuously, but this still catches a regression that leaves
+  -- an unarchived intermediate iteration around.
+  checkAllocationsAndHoldingExpiryAgree f.admin
+
+-- | Billing refresh in isolation: a rollover on an already-rolled iteration
+-- (empty `transferLegSides`) with `extraTransferLegSides = []` — no
+-- transfer executes, no payout, backing carries forward, iteration counter
+-- bumps. Amulet's canonical "keep the arrangement alive without spending"
+-- case that motivates iterated allocations existing at all.
+--
+-- Note: submitted as a direct `Allocation_Settle` for arithmetic clarity;
+-- in production the executor would route through
+-- `SettlementFactory_SettleBatch`, which asserts
+-- `not (null transferLegs) || not (null allocations)` — so a real
+-- billing refresh with empty stored legs and empty extras must go via
+-- the batch path. See `test_iterated_settle_batch_empty_legs` for that
+-- flow end-to-end.
+test_iterated_settle_billing_refresh : Script ()
+test_iterated_settle_billing_refresh = script do
+  f <- setupAllocateFixture "iter-refresh" False
+  -- Roll once so the current iteration has no transfer legs.
+  iter0 <- setupIteratedAllocation f 5.0
+  r1 <- submitSettleRollover f iter0 5.0
+  iter1 <- case r1.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected first rollover to produce iter 1"
+
+  -- Billing refresh: no legs, no extras, roll again with the same 5.0.
+  r2 <- submitSettleRollover f iter1 5.0
+  iter2 <- case r2.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected billing refresh to produce iter 2"
+  iter2Inner <- fetchInner f.admin iter2
+  iter2Inner.numIterations === 2
+  iter2Inner.allocation.transferLegSides === []
+  -- Locked backing = the 5.0 we rolled forward; no payout on this iteration.
+  case iter2Inner.holdingCids of
+    [cid] -> do
+      Some h <- queryContractId f.admin cid
+      h.amount === 5.0
+    _ -> assertFail "expected one locked backing on the new iteration"
+  -- authorizerHoldingCids on this Settle: just the new locked backing, no payout.
+  case TextMap.lookup f.instrumentId.id r2.authorizerHoldingCids of
+    Some [_] -> pure ()
+    _ -> assertFail "expected one entry (new locked backing) in authorizerHoldingCids"
+  checkAllocationsAndHoldingExpiryAgree f.admin
+
+-- ============================================================================
+-- Extra transfer legs on Settle: per-leg guards
+-- ============================================================================
+
+-- | Per-leg guard: an `extraTransferLegSides` entry on a different
+-- instrument is rejected. Otherwise the leg would escape the
+-- instrument-keyed netting but still appear in `EventLog_HoldingsChange`.
+test_iterated_settle_rejects_extra_leg_wrong_instrument : Script ()
+test_iterated_settle_rejects_extra_leg_wrong_instrument = script do
+  f <- setupAllocateFixture "iter-extra-leg-wrong-instrument" False
+  iter0 <- setupIteratedAllocation f 5.0
+  otherReceiver <- allocateParty "iter-extra-leg-other"
+  let foreignLeg = customLeg "extra-1" AllocationV2.SenderSide
+        (basicAccount otherReceiver) 1.0 "EURC"
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd iter0 AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = [foreignLeg]
+      nextIterationFunding = None
+      extraArgs
+
+-- | Per-leg guard: an `extraTransferLegSides` entry whose otherside is
+-- not a basic account is rejected. Otherwise the custody-shaped otherside
+-- would reach `regularAccountOwner`, unlike stored legs.
+test_iterated_settle_rejects_extra_leg_custody_otherside : Script ()
+test_iterated_settle_rejects_extra_leg_custody_otherside = script do
+  f <- setupAllocateFixture "iter-extra-leg-custody" False
+  iter0 <- setupIteratedAllocation f 5.0
+  otherReceiver <- allocateParty "iter-extra-leg-other"
+  provider <- allocateParty "iter-extra-leg-provider"
+  let custodyLeg = customLeg "extra-1" AllocationV2.SenderSide
+        (custodyAccount otherReceiver provider) 1.0 f.instrumentId.id
+  submitMustFailWithMessage "transfer leg otherside must be a basic account"
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd iter0 AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = [custodyLeg]
+      nextIterationFunding = None
+      extraArgs
+
+-- ============================================================================
+-- Committed + deadline withdraw semantics
+-- ============================================================================
+
+-- | A committed iterated allocation cannot be withdrawn before its
+-- settlement deadline (Splice's `ensureWithdrawIsAllowed` guard). After
+-- the deadline passes, the sender can withdraw and recover the reserved
+-- backing.
+test_iterated_committed_withdraw_gated_on_deadline : Script ()
+test_iterated_committed_withdraw_gated_on_deadline = script do
+  f <- setupAllocateFixture "iter-committed-withdraw" False
+  fundingCid <- createFunding f 15.0
+  let deadline = addRelTime f.now (seconds 60)
+      spec = (defaultSpec f) with
+        settlementDeadline = Some deadline
+        committed = True
+        nextIterationFunding =
+          Some (TextMap.fromList [(f.instrumentId.id, 5.0)])
+  result <- submitAllocate f spec [fundingCid]
+  origIface <- expectCompleted result
+
+  -- Pre-deadline Withdraw: rejected.
+  submitMustFail (actAs f.authorizer <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd origIface AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+
+  -- Advance past the settlement deadline.
+  passTime (seconds 61)
+
+  -- Post-deadline Withdraw: succeeds, recovers the full 15.0 backing.
+  wResult <- submit (actAs f.authorizer <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd origIface AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+  case TextMap.lookup f.instrumentId.id wResult.authorizerHoldingCids of
+    Some [cidIface] -> do
+      let concreteCid = fromInterfaceContractId
+            @CircleStablecoinHolding cidIface
+      Some h <- queryContractId f.authorizer concreteCid
+      h.amount === 15.0
+    _ -> assertFail "expected one recovered Holding on post-deadline Withdraw"
+
+-- ============================================================================
+-- `Some empty` funding, both sites
+-- ============================================================================
+
+-- | `Some TextMap.empty` at Allocate is valid — iteration is enabled but
+-- no funding is reserved this round. CIP-0112 §4.3.6 (the nextIterationFunding field docs) defines the empty-map meaning; §4.3.6.1 is the top-up example that exercises it
+-- this for the top-up / receiver-only flow.
+test_iterated_allocate_accepts_empty_funding : Script ()
+test_iterated_allocate_accepts_empty_funding = script do
+  f <- setupAllocateFixture "iter-empty-funding-allocate" False
+  fundingCid <- createFunding f 10.0
+  let spec = (defaultSpec f) with
+        settlementDeadline = Some (addRelTime f.now (days 365))
+        nextIterationFunding = Some TextMap.empty
+  result <- submitAllocate f spec [fundingCid]
+  _ <- expectCompleted result
+  pure ()
+
+-- | `Some TextMap.empty` at Settle rolls the current iteration into a
+-- next iteration that also carries `Some empty`. Enables the CIP-0112
+-- §4.3.6 "iteration enabled, nothing reserved this round" refresh: no
+-- new locked backing, and the previously-reserved 5.0 pays out to the
+-- authorizer.
+test_iterated_settle_accepts_empty_funding : Script ()
+test_iterated_settle_accepts_empty_funding = script do
+  f <- setupAllocateFixture "iter-empty-funding-settle" False
+  iter0 <- setupIteratedAllocation f 5.0
+  result <- submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd iter0 AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = Some TextMap.empty
+      extraArgs
+  iter1 <- case result.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected Settled + Some next iteration on empty-funding rollover"
+  iter1Inner <- fetchInner f.admin iter1
+  iter1Inner.allocation.nextIterationFunding === Some TextMap.empty
+  iter1Inner.holdingCids === []
+  -- Previously-reserved 5.0 pays out to the authorizer.
+  case TextMap.lookup f.instrumentId.id result.authorizerHoldingCids of
+    Some [cidIface] -> do
+      Some h <- queryContractId f.authorizer
+        (fromInterfaceContractId @CircleStablecoinHolding cidIface)
+      h.amount === 5.0
+    _ -> assertFail "expected one 5.0 payout Holding on empty-funding rollover"
+
+-- ============================================================================
+-- Rollover arithmetic + net-receiver
+-- ============================================================================
+
+-- | Rolling over more than the available input hits the value-conservation
+-- assert (`inputAmount insufficient for outputFundingAmount`).
+test_iterated_settle_rejects_rollover_over_input : Script ()
+test_iterated_settle_rejects_rollover_over_input = script do
+  f <- setupAllocateFixture "iter-over-rollover" False
+  iter0 <- setupIteratedAllocation f 5.0
+  -- iter0 has 15.0 locked (10 transfer leg + 5 reserved funding). After
+  -- executing the leg, inputAmount = 5.0. Try to roll 10.0 — fails.
+  submitMustFailWithMessage "inputAmount insufficient for outputFundingAmount"
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd iter0 AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding =
+        Some (TextMap.fromList [(f.instrumentId.id, 10.0)])
+      extraArgs
+
+-- | An iterated allocation whose stored legs are net-receiver: the
+-- authorizer receives more than they send, so per Amulet's
+-- `requiredBacking` formula (`max 0 (funding - netCredit)`) the
+-- authorizer doesn't have to bring funds to cover the reserved iteration
+-- funding — the incoming credit covers it. Allocate with no input
+-- holdings succeeds and stores empty holdingCids. Then Settle: the
+-- incoming 10.0 covers the 5.0 rolled forward and a 5.0 payout returns
+-- to the authorizer.
+test_iterated_allocate_net_receiver_no_upfront_backing : Script ()
+test_iterated_allocate_net_receiver_no_upfront_backing = script do
+  f <- setupAllocateFixture "iter-net-receiver" False
+  otherSender <- allocateParty "iter-net-receiver-sender"
+  let receiverLeg = customLeg "leg-1" AllocationV2.ReceiverSide
+        (basicAccount otherSender) 10.0 f.instrumentId.id
+      spec = (defaultSpec f) with
+        transferLegSides = [receiverLeg]
+        settlementDeadline = Some (addRelTime f.now (days 365))
+        nextIterationFunding =
+          Some (TextMap.fromList [(f.instrumentId.id, 5.0)])
+  allocRes <- submitAllocate f spec []
+  iter0 <- expectCompleted allocRes
+  origInner <- fetchInner f.admin iter0
+  -- No upfront lock required.
+  origInner.holdingCids === []
+  -- Settle. inputAmount = 0 (no locked backing) + 10 (net credit) = 10.
+  -- outputFunding = 5, payoutAmount = 5.
+  settleRes <- submitSettleRollover f iter0 5.0
+  iter1 <- case settleRes.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected Settled + Some next iteration for net-receiver rollover"
+  iter1Inner <- fetchInner f.admin iter1
+  case iter1Inner.holdingCids of
+    [cid] -> do
+      Some h <- queryContractId f.admin cid
+      h.amount === 5.0
+    _ -> assertFail "expected one 5.0 locked backing on the next iteration"
+
+-- ============================================================================
+-- expiresAt semantics: Settle grace window + admin-cancel recovery
+-- ============================================================================
+
+-- | An iterated allocation Settled *slightly after* its per-iteration
+-- `expiresAt` succeeds — Settle doesn't gate on `expiresAt` directly
+-- (matches Amulet + CIP-0112). The refreshed `expiresAt = old + 90d` is
+-- still ahead of `now` here, so the future-expiry assertion passes.
+test_iterated_settle_after_expires_at_succeeds : Script ()
+test_iterated_settle_after_expires_at_succeeds = script do
+  f <- setupAllocateFixture "iter-past-expiry" False
+  iter0 <- setupIteratedAllocation f 5.0
+  origInner <- fetchInner f.admin iter0
+  let origExpiresAt = origInner.expiresAt
+  -- Jump past the initial per-iteration expiry.
+  setTime (addRelTime origExpiresAt (seconds 1))
+  -- Settle still works and refreshes expiresAt.
+  result <- submitSettleRollover f iter0 5.0
+  case result.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some _ } ->
+      pure ()
+    _ -> assertFail "expected rollover to succeed past expiresAt"
+
+-- | Beyond one TTL past `expiresAt`, refresh would produce a bumped
+-- expiry still in the past. Amulet catches this with
+-- `assertWithinDeadline`; ours mirrors that. Cancel/Withdraw is the
+-- recovery path once the arrangement is dead.
+test_iterated_settle_too_late_rejected : Script ()
+test_iterated_settle_too_late_rejected = script do
+  f <- setupAllocateFixture "iter-too-late" False
+  iter0 <- setupIteratedAllocation f 5.0
+  origInner <- fetchInner f.admin iter0
+  let origExpiresAt = origInner.expiresAt
+  -- Jump one full TTL + 1s past origExpiresAt. Refresh candidate =
+  -- origExpiresAt + 90d, which is now behind `now`.
+  setTime (addRelTime origExpiresAt (days 90))
+  passTime (seconds 1)
+  submitMustFailWithMessage
+    "at or past deadline 'allocation.refreshedExpiresAt'"
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd iter0 AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding =
+        Some (TextMap.fromList [(f.instrumentId.id, 5.0)])
+      extraArgs
+
+-- | An iterated allocation whose executor abandons the arrangement can
+-- be cancelled by the admin at or after `expiresAt`, even with a
+-- long `settlementDeadline` (or none). This is the ~90-day fund recovery
+-- guarantee — matches Splice's `allocationV2_cancelDefaultImpl`.
+test_iterated_admin_cancel_at_expires_at_succeeds : Script ()
+test_iterated_admin_cancel_at_expires_at_succeeds = script do
+  f <- setupAllocateFixture "iter-admin-cancel" False
+  iter0 <- setupIteratedAllocation f 5.0
+  origInner <- fetchInner f.admin iter0
+  let origExpiresAt = origInner.expiresAt
+  -- Pre-expiry admin cancel is rejected.
+  submitMustFailWithMessage
+    "strictly before deadline 'allocation.expiresAt'"
+    (actAs f.admin <> disclose f.stateDisclosure) $
+    exerciseCmd iter0 AllocationV2.Allocation_Cancel with
+      actors = [f.admin]
+      extraArgs
+  -- Admin cancel is allowed at the boundary, not only strictly after it.
+  setTime origExpiresAt
+  wResult <- submit
+    (actAs f.admin <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd iter0 AllocationV2.Allocation_Cancel with
+      actors = [f.admin]
+      extraArgs
+  case wResult.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> assertFail "expected admin Cancel to succeed after expiresAt"
+  -- Full 15.0 (10 transfer + 5 reserved) returns to the authorizer.
+  case TextMap.lookup f.instrumentId.id wResult.authorizerHoldingCids of
+    Some cids -> do
+      total <- sum <$> forA cids
+        (\iface -> do
+           Some h <- queryContractId f.authorizer
+             (fromInterfaceContractId @CircleStablecoinHolding iface)
+           pure h.amount)
+      total === 15.0
+    _ -> assertFail "expected recovered Holdings under the instrument key"
+
+-- | Admin can cancel a *non-iterated* committed allocation with a long
+-- `settlementDeadline` once the per-iteration `expiresAt` (day 90) has
+-- passed, even though the settlement deadline (day 365) is still a long
+-- way out. Matches Amulet's `allocationV2_cancelDefaultImpl`, which gates
+-- admin-cancel purely on `expiresAt`. This is a deliberate behaviour
+-- change from an earlier iteration where admin-cancel gated on
+-- `settlementDeadline`; the authorizer's committed-Withdraw path
+-- (`test_iterated_committed_withdraw_gated_on_deadline`) still gates on
+-- `settlementDeadline`, so the counterparty-facing guarantee "funds are
+-- locked against everyone-but-admin until the deadline" is preserved.
+test_non_iterated_admin_cancel_before_settlement_deadline_succeeds : Script ()
+test_non_iterated_admin_cancel_before_settlement_deadline_succeeds = script do
+  f <- setupAllocateFixture "non-iter-admin-cancel" False
+  let spec = (defaultSpec f) with
+        committed = True
+        settlementDeadline = Some (addRelTime f.now (days 365))
+  allocationIfaceCid <- setupSettleAllocation f spec
+  -- Day 91: past expiresAt (day 90), well before settlementDeadline (day 365).
+  passTime (days 91)
+  result <- submit
+    (actAs f.admin <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.admin]
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> assertFail "expected Cancelled from admin at day 91"
+  -- All 10.0 of backing returns to the authorizer.
+  case TextMap.lookup f.instrumentId.id result.authorizerHoldingCids of
+    Some cids -> do
+      total <- sum <$> forA cids
+        (\iface -> do
+           Some h <- queryContractId f.authorizer
+             (fromInterfaceContractId @CircleStablecoinHolding iface)
+           pure h.amount)
+      total === 10.0
+    _ -> assertFail "expected recovered Holdings under the instrument key"
+
+-- | A non-iterated allocation Settled inside the one-TTL grace window
+-- past its `expiresAt` still succeeds. Amulet's Settle refresh check
+-- fires unconditionally (including for terminating `nextIterationFunding
+-- = None`), so what matters is that the refreshed candidate value is
+-- still ahead of `now`. With `expiresAt = day 90` and Settle at day 91,
+-- the candidate is `90 + 90 = 180`, still in the future.
+test_non_iterated_settle_within_grace_succeeds : Script ()
+test_non_iterated_settle_within_grace_succeeds = script do
+  f <- setupAllocateFixture "non-iter-grace" False
+  let spec = (defaultSpec f) with
+        settlementDeadline = Some (addRelTime f.now (days 365))
+  origIface <- setupSettleAllocation f spec
+  -- Jump 91 days forward — one day past `allocationIterationMaxTtl` but
+  -- well inside the one-TTL grace window (and well inside `settlementDeadline`).
+  passTime (days 91)
+  _ <- submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd origIface AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  pure ()
+
+-- | A non-iterated allocation Settles past the one-TTL window the refresh
+-- would have imposed. The refreshed `expiresAt` is only derived when the
+-- caller asks for a next iteration, which is the only case that reads it,
+-- so a non-iterated settle is bounded by `settlementDeadline` alone.
+--
+-- Deliberate divergence from Amulet, whose v2 Settle refreshes
+-- unconditionally: that gates settlement on a value it then discards, and
+-- CIP-0112 5.1 requires v1 allocations — which route through this body and
+-- never iterate — to stay settleable via SettleBatch.
+test_non_iterated_settle_past_grace_succeeds : Script ()
+test_non_iterated_settle_past_grace_succeeds = script do
+  f <- setupAllocateFixture "non-iter-past-grace" False
+  let spec = (defaultSpec f) with
+        settlementDeadline = Some (addRelTime f.now (days 365))
+  origIface <- setupSettleAllocation f spec
+  -- Day 180 + 1s: one second past where the refresh candidate would sit.
+  passTime (days 180)
+  passTime (seconds 1)
+  result <- submit
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure
+      <> disclose f.emitterDisclosure) $
+    exerciseCmd origIface AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Settled {} -> pure ()
+    _ -> assertFail "expected Settled past the refresh window"
+
+-- ============================================================================
+-- Extra transfer leg that spends part of reserved funding
+-- ============================================================================
+
+-- | An iterated allocation with reserved funding gets an extra sender
+-- leg at Settle. The leg spends 3 of the 5 reserved units; 2 remain to
+-- roll forward, and the reserved 5.0 was replaced by a fresh 2.0 lock.
+test_iterated_settle_extra_leg_spends_reserved : Script ()
+test_iterated_settle_extra_leg_spends_reserved = script do
+  f <- setupAllocateFixture "iter-extra-leg-spend" False
+  otherReceiver <- allocateParty "iter-extra-leg-recipient"
+  -- iter0 has 10 transfer leg (spent to executor on Settle) + 5 reserved.
+  iter0 <- setupIteratedAllocation f 5.0
+  let extraSpend = customLeg "extra-1" AllocationV2.SenderSide
+        (basicAccount otherReceiver) 3.0 f.instrumentId.id
+  result <- submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd iter0 AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = [extraSpend]
+      -- Roll only 2.0 into the next iteration (5 reserved - 3 spent).
+      nextIterationFunding =
+        Some (TextMap.fromList [(f.instrumentId.id, 2.0)])
+      extraArgs
+  iter1 <- case result.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected Settled + Some next iteration"
+  iter1Inner <- fetchInner f.admin iter1
+  case iter1Inner.holdingCids of
+    [cid] -> do
+      Some h <- queryContractId f.admin cid
+      h.amount === 2.0
+    _ -> assertFail "expected one locked backing of 2.0 on the next iteration"
+
+-- ============================================================================
+-- SettleBatch with empty legs and one iterated allocation (billing refresh)
+-- ============================================================================
+
+-- | Billing-refresh via `SettlementFactory_SettleBatch`: the batch has
+-- zero transfer legs and one allocation. Per CIP-0112, this represents
+-- "no transfers this round, just roll the reservation forward."
+-- `CircleStablecoinSettlementFactory` used to reject empty legs
+-- unconditionally; now it accepts them when at least one allocation is
+-- finalized.
+test_iterated_settle_batch_empty_legs : Script ()
+test_iterated_settle_batch_empty_legs = script do
+  f <- setupAllocateFixture "iter-batch-empty-legs" False
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some settlementFactoryDisclosure <- queryDisclosure f.admin settlementFactoryCid
+  let settlementFactoryIfaceCid =
+        toInterfaceContractId @AllocationV2.SettlementFactory settlementFactoryCid
+  -- Roll once so the iteration has no stored legs, only reserved funding.
+  iter0 <- setupIteratedAllocation f 5.0
+  r1 <- submitSettleRollover f iter0 5.0
+  iter1 <- case r1.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected first rollover to produce iter 1"
+
+  -- SettleBatch with empty transferLegs and one FinalizedAllocation.
+  batchResult <- submit
+    (actAs f.admin <> actAs f.executor
+      <> disclose settlementFactoryDisclosure
+      <> disclose f.stateDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = []
+        allocations =
+          [ AllocationV2.FinalizedAllocation with
+              allocationCid = iter1
+              extraTransferLegSides = []
+              nextIterationFunding =
+                Some (TextMap.fromList [(f.instrumentId.id, 5.0)])
+          ]
+        actors = [f.executor]
+        extraArgs
+  -- Locate the recreated iter2 from the per-allocation Settle result.
+  iter1Result <- case batchResult.allocationSettleResults of
+    [r] -> pure r
+    _ -> abort "expected exactly one per-allocation result"
+  iter2 <- case iter1Result.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected Settled + Some next iteration from batch refresh"
+  iter2Inner <- fetchInner f.admin iter2
+  iter2Inner.numIterations === 2
+  case iter2Inner.holdingCids of
+    [cid] -> do
+      Some h <- queryContractId f.admin cid
+      h.amount === 5.0
+      -- Splice conformance: lock.expiresAt must match allocation.expiresAt.
+      (h.lock >>= (.expiresAt)) === Some iter2Inner.expiresAt
+    _ -> assertFail "expected one 5.0 locked backing on iter 2"
+
+-- ============================================================================
+-- CIP-0112 §4.3.6.1 top-up via SettleBatch
+-- ============================================================================
+
+-- | The CIP-0112 top-up flow: an existing iterated allocation gets its
+-- reserved funding bumped via a self-transfer allocation batched with
+-- it. The self-transfer allocation approves the sender side (locking
+-- topup funds); the iterated allocation approves the same leg on the
+-- receiver side (in `extraTransferLegSides`) and rolls the topup amount
+-- into next iteration's funding. Both allocations settle atomically.
+--
+-- Setup: iter0 has 5 reserved. Roll once to iter1 (empty stored legs,
+-- 5 locked). Authorizer creates a self-transfer of 3. SettleBatch
+-- executes: transfer 3 from authorizer's unlocked → topup allocation
+-- releases 3 → iter1 catches 3 on receiver side + rolls funding forward
+-- to 8. Result: iter2 has 8 locked.
+test_iterated_settle_batch_topup : Script ()
+test_iterated_settle_batch_topup = script do
+  f <- setupAllocateFixture "iter-batch-topup" False
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some settlementFactoryDisclosure <- queryDisclosure f.admin settlementFactoryCid
+  let settlementFactoryIfaceCid =
+        toInterfaceContractId @AllocationV2.SettlementFactory settlementFactoryCid
+
+  -- Set up the iterated allocation and roll once so stored legs are [].
+  iter0 <- setupIteratedAllocation f 5.0
+  r1 <- submitSettleRollover f iter0 5.0
+  iter1 <- case r1.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected first rollover to produce iter 1"
+
+  -- Authorizer sets up an unlocked 3.0 holding to fund the topup.
+  topupFunding <- createFunding f 3.0
+
+  -- Create a single-use topup allocation: authorizer approves the sender
+  -- side of a 3.0 self-transfer, locking the 3.0 backing until settle.
+  let topupLegId = "topup-leg"
+      topupSenderLeg = customLeg topupLegId AllocationV2.SenderSide
+        (basicAccount f.authorizer) 3.0 f.instrumentId.id
+      topupSpec = (defaultSpec f) with
+        transferLegSides = [topupSenderLeg]
+        settlementDeadline = Some (addRelTime f.now (days 365))
+        nextIterationFunding = None
+        committed = False
+  topupResult <- submitAllocate f topupSpec [topupFunding]
+  topupAlloc <- expectCompleted topupResult
+
+  -- SettleBatch: one transfer leg (the topup), two allocations —
+  -- the topup single-use + iter1 catching it on receiver side.
+  let topupTransferLeg = AllocationV2.TransferLeg with
+        transferLegId = topupLegId
+        sender = basicAccount f.authorizer
+        receiver = basicAccount f.authorizer
+        amount = 3.0
+        instrumentId = f.instrumentId.id
+        meta = emptyMetadata
+      topupReceiverSide = customLeg topupLegId AllocationV2.ReceiverSide
+        (basicAccount f.authorizer) 3.0 f.instrumentId.id
+  batchResult <- submit
+    (actAs f.admin <> actAs f.executor <> disclose settlementFactoryDisclosure
+      <> disclose f.stateDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [topupTransferLeg]
+        allocations =
+          [ AllocationV2.FinalizedAllocation with
+              allocationCid = topupAlloc
+              extraTransferLegSides = []
+              nextIterationFunding = None
+          , AllocationV2.FinalizedAllocation with
+              allocationCid = iter1
+              extraTransferLegSides = [topupReceiverSide]
+              -- Roll funding forward from 5 to 8 (5 held + 3 topup).
+              nextIterationFunding =
+                Some (TextMap.fromList [(f.instrumentId.id, 8.0)])
+          ]
+        actors = [f.executor]
+        extraArgs
+  -- Two per-allocation results: topup single-use + iter1 rollover.
+  iter1Result <- case batchResult.allocationSettleResults of
+    [_, r] -> pure r
+    _ -> abort "expected two per-allocation results"
+  iter2 <- case iter1Result.output of
+    AllocationV2.AllocationResult_Settled { nextIterationAllocationCid = Some cid } ->
+      pure cid
+    _ -> abort "expected Settled + Some next iteration for iter1 in batch"
+  iter2Inner <- fetchInner f.admin iter2
+  iter2Inner.numIterations === 2
+  iter2Inner.allocation.nextIterationFunding
+    === Some (TextMap.fromList [(f.instrumentId.id, 8.0)])
+  case iter2Inner.holdingCids of
+    [cid] -> do
+      Some h <- queryContractId f.admin cid
+      h.amount === 8.0
+    _ -> assertFail "expected one 8.0 locked backing on iter 2 after topup"
+  -- Splice conformance sweep: lock.expiresAt == allocation.expiresAt on
+  -- every remaining live allocation.
+  checkAllocationsAndHoldingExpiryAgree f.admin

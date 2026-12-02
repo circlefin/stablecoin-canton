@@ -1,0 +1,47 @@
+# Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Test-only fixtures shipped as a distinct DAR from `circle-stablecoin-tests`.
+# Templates defined here get their own package ID (a hash over the entire
+# package contents), which lets adversarial tests model attacker-controlled
+# DARs — the exact threat model H1's `fromInterface` identity check defends
+# against. Kept separate from `stablecoin-tests` so it does not depend on
+# `daml-script`, avoiding the template-interface-depends-on-daml-script
+# compiler warning that would otherwise fire for `ForgedAllocation`.
+name: circle-stablecoin-tests-fixtures
+source: daml
+version: 0.1.0
+dependencies:
+  - daml-prim
+  - daml-stdlib
+data-dependencies:
+  - ../circle-stablecoin/.daml/dist/circle-stablecoin-0.1.2.dar
+  - ../dars/vendor/splice-api-token-metadata-v1-1.0.0.dar
+  - ../dars/vendor/splice-api-token-holding-v2-1.0.0.dar
+  - ../dars/vendor/splice-api-token-allocation-v2-1.0.0.dar
+  - ../dars/vendor/splice-token-standard-utils-2.0.0.dar
+build-options:
+  - --target=2.3
+  - --explicit-serializable=yes
+  - --ghc-option=-Wunused-top-binds
+  - --ghc-option=-Wunused-matches
+  - --ghc-option=-Wunused-do-bind
+  - --ghc-option=-Wincomplete-uni-patterns
+  - --ghc-option=-Wredundant-constraints
+  - --ghc-option=-Wmissing-signatures
+  - --ghc-option=-Werror
+components:
+  - oci://europe-docker.pkg.dev/da-images/public/components/damlc:3.5.2@sha256:41603cd5f75a51cd7e41b7116f148a4be8f88257f939a685adc0a09e1e01450f

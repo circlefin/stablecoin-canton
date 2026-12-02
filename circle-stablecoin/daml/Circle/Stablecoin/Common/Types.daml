@@ -1,0 +1,115 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Non-template ABI types shared by independently upgradeable Circle assets.
+--
+-- This module deliberately contains no contract templates or asset-specific
+-- identifiers. Instrument-generic template packages can depend on this common
+-- DAR without coupling their package identity or upgrade lifecycle.
+module Circle.Stablecoin.Common.Types (
+  BytesHex,
+  PublicKeyHex,
+  SignatureHex,
+  SignerKeyConfig(..),
+  IntentArgs(..),
+  MonitorScope(..),
+) where
+
+import DA.Crypto.Text (BytesHex, PublicKeyHex, SignatureHex)
+
+-- | Authorized public keys and the m-of-n threshold for one admin actor.
+--
+-- Signature validation and threshold invariants belong to the downstream
+-- intent dispatcher; this foundation type fixes the payload encoding only.
+data SignerKeyConfig = SignerKeyConfig
+  with
+    keys : [PublicKeyHex]
+    threshold : Int
+  deriving (Eq, Show, Serializable)
+
+-- | Closed set of arguments accepted by the signed admin-intent dispatcher.
+--
+-- The state dispatch and signature verifier are intentionally downstream. This
+-- shared declaration gives each independently upgradeable asset package the
+-- same intent encoding without adding a nonfunctional dispatcher.
+data IntentArgs
+  = IncrementMinterAllowanceArgs with increment : Decimal
+  | ConfigureMinterArgs with allowance : Decimal
+  | RemoveMinterArgs
+  | ConfigureControllerArgs with minterController : Party; minter : Party
+  | RemoveControllerArgs with minterController : Party
+  | PauseArgs
+  | UnpauseArgs
+  | BlocklistArgs with target : Party
+  | UnblocklistArgs with target : Party
+  | UpdateMasterMinterArgs with
+      newMasterMinter : Party
+      newSignerKeys : SignerKeyConfig
+  | UpdateBlocklisterArgs with
+      newBlocklister : Party
+      newSignerKeys : SignerKeyConfig
+  | UpdateUnblocklisterArgs with
+      newUnblocklister : Party
+      newSignerKeys : SignerKeyConfig
+  | UpdatePauserArgs with
+      newPauser : Party
+      newSignerKeys : SignerKeyConfig
+  | ProposeOwnerTransferArgs with
+      newOwner : Party
+      newSignerKeys : SignerKeyConfig
+  | AcceptOwnershipArgs
+  | CancelOwnerTransferArgs
+  | SetAuthorizedSignerKeyArgs with
+      party : Party
+      keys : [PublicKeyHex]
+      threshold : Int
+  | UpdateMetadataUpdaterArgs with
+      newMetadataUpdater : Party
+      newSignerKeys : SignerKeyConfig
+  | UpdateMetadataArgs with
+      newName : Text
+      newSymbol : Text
+      newCurrency : Text
+  | UpdateMonitorsArgs with
+      scope : MonitorScope
+      newMonitors : [Party]
+  | UpdateAllowedRelayersArgs with
+      newAllowedRelayers : [Party]
+  deriving (Eq, Show, Serializable)
+
+-- | Independently managed monitor list.
+--
+-- Each event-category scope is observed by its own dedicated party; which
+-- nodes host that party is decided off-ledger. No list observes every
+-- category, so a monitor whose participant has not vetted the package blocks
+-- only the events of its own category.
+data MonitorScope
+  = AdminScope
+    -- ^ Not carried by any contract, so every update to it is rejected. Kept
+    -- so the tag-19 wire codes stay stable.
+  | MovementScope
+    -- ^ Holdings changes: mints, burns, transfers, locks, and allocations.
+  | SupplyScope
+    -- ^ Total-supply increments and decrements.
+  | BlocklistScope
+    -- ^ Blocklist additions and removals.
+  | PauseScope
+    -- ^ Pause and unpause.
+  | KeyRotationScope
+    -- ^ Signer keys, role rotations, and ownership transfer.
+  | MintConfigScope
+    -- ^ Controller bindings and minter enablement, allowance, and removal.
+  deriving (Eq, Show, Serializable)

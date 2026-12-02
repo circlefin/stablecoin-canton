@@ -1,0 +1,611 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Per-allocation `Allocation_Settle` tests.
+module Circle.Stablecoin.Test.Allocation.Settle where
+
+import DA.Assert ((===))
+import DA.List (sort)
+import DA.Map qualified as Map
+import DA.Optional (isNone)
+import DA.Set qualified as Set
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Allocation
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.State hiding (extraArgs)
+import Circle.Stablecoin.Test.Allocation.Common
+import Circle.Stablecoin.Test.Common (assertMovementObservers, usdcMetadata)
+import Circle.Stablecoin.Test.TransferFactory.Common
+  ( allocateHoldingsChange
+  , assertHoldingsChange
+  , holdingsChangeEvents
+  )
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.TokenStandard.Utils (basicAccount)
+
+test_allocation_settle_happy_path : Script ()
+test_allocation_settle_happy_path = script do
+  f <- setupAllocateFixture "settle-happy" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  -- Backing exists before Settle.
+  authorizerHoldingsBefore <- query @CircleStablecoinHolding f.authorizer
+  length authorizerHoldingsBefore === 1
+  result <- submitSettle f allocationIfaceCid
+  case result.output of
+    AllocationV2.AllocationResult_Settled None -> pure ()
+    _ -> abort "expected Settled with no next iteration"
+  TextMap.toList result.authorizerHoldingCids === []
+  -- Settle result meta carries Splice's v1 tx-history tags on top of the
+  -- caller's meta.
+  TextMap.lookup "splice.lfdecentralizedtrust.org/tx-kind" result.meta.values
+    === Some "settle-V2-allocation"
+  TextMap.lookup "splice.lfdecentralizedtrust.org/reason" result.meta.values
+    === Some "settle V2 allocation"
+  -- Backing archived; net outbound equals locked amount so no change holding
+  -- is created for the sender.
+  authorizerHoldingsAfter <- query @CircleStablecoinHolding f.authorizer
+  length authorizerHoldingsAfter === 0
+  None <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  pure ()
+
+-- | Actors missing admin: reject.
+test_allocation_settle_rejects_missing_admin : Script ()
+test_allocation_settle_rejects_missing_admin = script do
+  f <- setupAllocateFixture "settle-no-admin" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Actors missing any executor: reject.
+test_allocation_settle_rejects_missing_executor : Script ()
+test_allocation_settle_rejects_missing_executor = script do
+  f <- setupAllocateFixture "settle-no-executor" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Actors set must exactly equal `admin + executors` — extras beyond the
+-- required set are rejected (Splice `checkActors` + `isEqualSetR` semantics).
+test_allocation_settle_rejects_extras : Script ()
+test_allocation_settle_rejects_extras = script do
+  f <- setupAllocateFixture "settle-extras" False
+  extra <- allocateParty "settle-extras-extra"
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  submitMustFail (actAs f.admin <> actAs f.executor <> actAs extra <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor, extra]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Deadline already passed: reject.
+test_allocation_settle_rejects_past_deadline : Script ()
+test_allocation_settle_rejects_past_deadline = script do
+  f <- setupAllocateFixture "settle-past-deadline" False
+  allocationIfaceCid <- setupSettleAllocation f
+    ((defaultSpec f) with settlementDeadline = Some (addRelTime f.now (seconds 1)))
+  passTime (seconds 2)
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Missing deadline: Settle is not deadline-gated.
+test_allocation_settle_no_deadline_allowed : Script ()
+test_allocation_settle_no_deadline_allowed = script do
+  f <- setupAllocateFixture "settle-no-deadline" False
+  allocationIfaceCid <- setupSettleAllocation f
+    ((defaultSpec f) with
+      settlementDeadline = None
+      committed = False)
+  result <- submitSettle f allocationIfaceCid
+  case result.output of
+    AllocationV2.AllocationResult_Settled None -> pure ()
+    _ -> abort "expected Settled"
+
+-- | Instrument paused: reject.
+test_allocation_settle_rejects_when_paused : Script ()
+test_allocation_settle_rejects_when_paused = script do
+  f <- setupAllocateFixture "settle-paused-unpaused" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  -- Flip pause after allocation is funded.
+  Some (stateCid, _) <-
+    queryByKey @CircleStablecoinState f.admin f.instrumentId
+  submit f.admin $ archiveCmd stateCid
+  pausedStateCid <- submit f.admin $ createCmd CircleStablecoinState with
+    instrumentId = f.instrumentId
+    owner = f.admin
+    masterMinter = f.admin
+    blocklister = f.admin
+    unblocklister = f.admin
+    pauser = f.admin
+    metadataUpdater = f.admin
+    enabledMinters = Set.empty
+    minterControllers = Map.empty
+    paused = True
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  Some pausedDisclosure <- queryDisclosure f.admin pausedStateCid
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose pausedDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Blocklisted authorizer: reject.
+test_allocation_settle_rejects_blocklisted_authorizer : Script ()
+test_allocation_settle_rejects_blocklisted_authorizer = script do
+  f <- setupAllocateFixture "settle-blk-authorizer" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  Some (blocklistCid, _) <-
+    queryByKey @CircleStablecoinBlocklist f.admin f.instrumentId
+  submit f.admin $ archiveCmd blocklistCid
+  _ <- submit f.admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId = f.instrumentId
+    entries = Set.fromList [f.authorizer]
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Blocklisted otherside on any leg: reject.
+test_allocation_settle_rejects_blocklisted_otherside : Script ()
+test_allocation_settle_rejects_blocklisted_otherside = script do
+  f <- setupAllocateFixture "settle-blk-otherside" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  Some (blocklistCid, _) <-
+    queryByKey @CircleStablecoinBlocklist f.admin f.instrumentId
+  submit f.admin $ archiveCmd blocklistCid
+  _ <- submit f.admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId = f.instrumentId
+    entries = Set.fromList [f.executor]
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Blocklisted executor (not also an otherside) rejects Settle. The default
+-- fixture uses the executor as the sole otherside, so this test uses a spec
+-- with a distinct otherside party to isolate the executor check.
+test_allocation_settle_rejects_blocklisted_executor : Script ()
+test_allocation_settle_rejects_blocklisted_executor = script do
+  f <- setupAllocateFixture "settle-blk-executor" False
+  otherside <- allocateParty "settle-blk-executor-otherside"
+  let spec = (settleSpec f) with
+        transferLegSides =
+          [ customLeg "leg-1" AllocationV2.SenderSide
+              (basicAccount otherside) 10.0 f.instrumentId.id
+          ]
+  allocationIfaceCid <- setupSettleAllocation f spec
+  Some (blocklistCid, _) <-
+    queryByKey @CircleStablecoinBlocklist f.admin f.instrumentId
+  submit f.admin $ archiveCmd blocklistCid
+  _ <- submit f.admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId = f.instrumentId
+    entries = Set.fromList [f.executor]
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | extraTransferLegSides is not supported at launch: reject.
+test_allocation_settle_rejects_extra_transfer_leg_sides : Script ()
+test_allocation_settle_rejects_extra_transfer_leg_sides = script do
+  f <- setupAllocateFixture "settle-extras" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  let extraLeg = senderLeg (basicAccount f.executor) f.instrumentId.id
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = [extraLeg]
+      nextIterationFunding = None
+      extraArgs
+
+-- | nextIterationFunding is not supported at launch: reject.
+test_allocation_settle_rejects_next_iteration_funding : Script ()
+test_allocation_settle_rejects_next_iteration_funding = script do
+  f <- setupAllocateFixture "settle-iterated" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  submitMustFail (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = Some (TextMap.fromList [(f.instrumentId.id, 10.0)])
+      extraArgs
+
+-- | Defense-in-depth: an allocation whose backing doesn't belong to the
+-- authorizer aborts at Settle. Only reachable via a direct-template create
+-- bypass; on the factory path `promote` guarantees ownership.
+test_allocation_settle_rejects_foreign_backing : Script ()
+test_allocation_settle_rejects_foreign_backing = script do
+  f <- setupAllocateFixture "settle-foreign-backing" False
+  stranger <- allocateParty "settle-foreign-backing-stranger"
+  -- Stranger creates a locked holding owned by them, on our instrument.
+  strangerCid <- submit (actAs f.admin <> actAs stranger) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = f.instrumentId
+      account = basicAccount stranger
+      amount = 10.0
+      lock = Some HoldingV2.Lock with
+        holders = [f.executor]
+        expiresAt = Some (addRelTime f.now (seconds 60))
+        expiresAfter = None
+        context = Some "settlement-1"
+  -- Directly create an allocation citing the stranger's cid as backing.
+  allocationCid <- submit (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinAllocation with
+      instrumentId = f.instrumentId
+      settlement = usdcSettlement f.executor
+      allocation = settleSpec f
+      holdingCids = [strangerCid]
+      createdAt = f.now
+      numIterations = 0
+      originalAllocationCid = None
+      expiresAt = f.now
+      meta = usdcMetadata
+  let allocationIfaceCid = toInterfaceContractId @AllocationV2.Allocation allocationCid
+  Some strangerDisclosure <- queryDisclosure f.admin strangerCid
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> actAs stranger <> disclose f.stateDisclosure <> disclose strangerDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Defense-in-depth: an allocation whose backing is on a different
+-- instrument aborts at Settle. Only reachable if the same admin issues two
+-- instruments; on the factory path `promote` guarantees the instrument
+-- matches.
+test_allocation_settle_rejects_wrong_instrument_backing : Script ()
+test_allocation_settle_rejects_wrong_instrument_backing = script do
+  f <- setupAllocateFixture "settle-wrong-instrument" False
+  -- Same admin issues an "EURC" instrument alongside USDC.
+  let eurcInstrumentId = HoldingV2.InstrumentId with admin = f.admin; id = "EURC"
+  eurcCid <- submit (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = eurcInstrumentId
+      account = basicAccount f.authorizer
+      amount = 10.0
+      lock = Some HoldingV2.Lock with
+        holders = [f.executor]
+        expiresAt = Some (addRelTime f.now (seconds 60))
+        expiresAfter = None
+        context = Some "settlement-1"
+  -- Directly create a USDC allocation but back it with an EURC cid.
+  allocationCid <- submit (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinAllocation with
+      instrumentId = f.instrumentId
+      settlement = usdcSettlement f.executor
+      allocation = settleSpec f
+      holdingCids = [eurcCid]
+      createdAt = f.now
+      numIterations = 0
+      originalAllocationCid = None
+      expiresAt = f.now
+      meta = usdcMetadata
+  let allocationIfaceCid = toInterfaceContractId @AllocationV2.Allocation allocationCid
+  Some eurcDisclosure <- queryDisclosure f.admin eurcCid
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure <> disclose eurcDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Defense-in-depth: an allocation whose backing is unlocked aborts at
+-- Settle. Only reachable via a direct-template create bypass; on the
+-- factory path `promote` always creates locked backing.
+test_allocation_settle_rejects_unlocked_backing : Script ()
+test_allocation_settle_rejects_unlocked_backing = script do
+  f <- setupAllocateFixture "settle-unlocked-backing" False
+  unlockedCid <- submit (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = f.instrumentId
+      account = basicAccount f.authorizer
+      amount = 10.0
+      lock = None
+  allocationCid <- submit (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinAllocation with
+      instrumentId = f.instrumentId
+      settlement = usdcSettlement f.executor
+      allocation = settleSpec f
+      holdingCids = [unlockedCid]
+      createdAt = f.now
+      numIterations = 0
+      originalAllocationCid = None
+      expiresAt = f.now
+      meta = usdcMetadata
+  let allocationIfaceCid = toInterfaceContractId @AllocationV2.Allocation allocationCid
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- | Settle preserves caller's `extraArgs.meta` verbatim and layers
+-- Splice's v1 tx-history tags on top.
+test_allocation_settle_forwards_extra_args_meta : Script ()
+test_allocation_settle_forwards_extra_args_meta = script do
+  f <- setupAllocateFixture "settle-meta" False
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  let commandMeta = Metadata with
+        values = TextMap.fromList [("circle-command-id", "settle-command-id")]
+      correlatingExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = commandMeta
+  result <- submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs = correlatingExtraArgs
+  TextMap.lookup "circle-command-id" result.meta.values
+    === Some "settle-command-id"
+  TextMap.lookup "splice.lfdecentralizedtrust.org/tx-kind" result.meta.values
+    === Some "settle-V2-allocation"
+  TextMap.lookup "splice.lfdecentralizedtrust.org/reason" result.meta.values
+    === Some "settle V2 allocation"
+
+-- | Pure-sender spec (all `SenderSide` legs, no receiver legs) results in
+-- `outputAmount = 0` on Settle: the allocation archives and the Allocate-time
+-- change holding is left untouched — no new authorizer holding is created.
+test_allocation_settle_pure_sender_no_settle_output : Script ()
+test_allocation_settle_pure_sender_no_settle_output = script do
+  f <- setupAllocateFixture "settle-sender-no-output" False
+  fundingCid <- createFunding f 15.0
+  allocationIfaceCid <- do
+    result <- submitAllocate f (settleSpec f) [fundingCid]
+    expectCompleted result
+  -- After Allocate the authorizer sees two holdings: the locked backing (10)
+  -- referenced by the allocation, and the unlocked change (5) returned by the
+  -- factory.
+  allocateChangeCid <- do
+    holdings <- query @CircleStablecoinHolding f.authorizer
+    let unlocked = filter (\(_, h) -> isNone h.lock) holdings
+    case unlocked of
+      [(cid, h)] -> do
+        h.amount === 5.0
+        pure cid
+      _ -> abort "expected exactly one Allocate-time change holding"
+
+  result <- submitSettle f allocationIfaceCid
+  case result.output of
+    AllocationV2.AllocationResult_Settled None -> pure ()
+    _ -> abort "expected Settled with no next iteration"
+
+  -- Settle didn't create any new authorizer holding — outputAmount was 0.
+  TextMap.toList result.authorizerHoldingCids === []
+  -- The Allocate-time change is still there, untouched.
+  Some allocateChange <- queryContractId f.authorizer allocateChangeCid
+  allocateChange.amount === 5.0
+  isNone allocateChange.lock === True
+
+-- | Receiver-side allocation: Settle creates a new holding for the receiver.
+-- The receiver's allocation has no backing (holdingCids = []); Settle mints a
+-- fresh holding from the positive net credit of the ReceiverSide leg.
+--
+-- The receiver party is DISTINCT from the settlement executor and is NOT in
+-- `arg.actors` at Settle time, so the receiver's authority for the `create`
+-- of their new holding must reach the choice body via the allocation's
+-- signatory chain (`regularAccountOwner allocation.authorizer`). This
+-- verifies the claim that no `Preapproval_Transfer` is needed on the
+-- receiver-authored allocation path.
+test_allocation_settle_receiver_gets_holding : Script ()
+test_allocation_settle_receiver_gets_holding = script do
+  f <- setupAllocateFixture "settle-receiver" False
+  receiver <- allocateParty "settle-receiver-receiver"
+  let receiverSpec = AllocationV2.AllocationSpecification with
+        admin = f.instrumentId.admin
+        authorizer = basicAccount receiver
+        transferLegSides =
+          [ customLeg "leg-1" AllocationV2.ReceiverSide
+              (basicAccount f.authorizer) 10.0 f.instrumentId.id
+          ]
+        settlementDeadline = Some (addRelTime f.now (seconds 60))
+        nextIterationFunding = None
+        committed = False
+        meta = usdcMetadata
+  -- Receiver authors their own allocation via the factory. netOutbound = 0,
+  -- so no backing is needed.
+  allocateResult <- submit
+    (actAs receiver <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = receiverSpec
+      requestedAt = f.now
+      inputHoldingCids = []
+      extraArgs
+      actors = [receiver]
+  allocationIfaceCid <- expectCompleted allocateResult
+  -- Settle with only admin + executor; receiver is NOT in actors. Their
+  -- authority for the output holding create comes from being a signatory of
+  -- the allocation they authored.
+  (result, tree) <- submitResultAndTree
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Settled None -> pure ()
+    _ -> abort "expected Settled with no next iteration"
+  -- A fresh holding of 10.0 must now exist for the receiver.
+  receiverHoldings <- query @CircleStablecoinHolding receiver
+  receiverCid <- case receiverHoldings of
+    [(cid, h)] -> do
+      isNone h.lock === True
+      h.amount === 10.0
+      h.account === basicAccount receiver
+      h.instrumentId === f.instrumentId
+      pure cid
+    _ -> abort "expected exactly one new holding for receiver"
+  -- The new receipt cid is surfaced in `authorizerHoldingCids`.
+  TextMap.lookup f.instrumentId.id result.authorizerHoldingCids ===
+    Some [toInterfaceContractId @HoldingV2.Holding receiverCid]
+  -- Settle emits a holdings-change event: no inputs, the new holding as output.
+  assertHoldingsChange tree
+    (allocateHoldingsChange f.admin receiver
+      []
+      (map allocationLegToEventLeg receiverSpec.transferLegSides)
+      [toInterfaceContractId @HoldingV2.Holding receiverCid])
+  -- Allocation is archived.
+  None <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  pure ()
+
+-- | Mixed-leg (net-receiver) allocation: ReceiverSide 10 minus SenderSide 5
+-- nets to 5 USDC output via the factory path. No backing needed since netOut = 0.
+test_allocation_settle_mixed_legs_net_receiver : Script ()
+test_allocation_settle_mixed_legs_net_receiver = script do
+  f <- setupAllocateFixture "settle-mixed-net-receiver" False
+  receiver <- allocateParty "settle-mixed-net-receiver-receiver"
+  -- Receiver receives 10 and sends 5 on the same instrument → net +5.
+  -- Distinct from f.executor so the create-for-authorizer authority must
+  -- come from the allocation's signatory chain, not `arg.actors`.
+  let mixedSpec = AllocationV2.AllocationSpecification with
+        admin = f.instrumentId.admin
+        authorizer = basicAccount receiver
+        transferLegSides =
+          [ customLeg "leg-in"  AllocationV2.ReceiverSide
+              (basicAccount f.authorizer) 10.0 f.instrumentId.id
+          , customLeg "leg-out" AllocationV2.SenderSide
+              (basicAccount f.authorizer) 5.0  f.instrumentId.id
+          ]
+        settlementDeadline = Some (addRelTime f.now (seconds 60))
+        nextIterationFunding = None
+        committed = False
+        meta = usdcMetadata
+  allocateResult <- submit
+    (actAs receiver <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = mixedSpec
+      requestedAt = f.now
+      inputHoldingCids = []
+      extraArgs
+      actors = [receiver]
+  allocationIfaceCid <- expectCompleted allocateResult
+  -- Settle with only admin + executor. Receiver is NOT in actors.
+  result <- submit
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Settled None -> pure ()
+    _ -> abort "expected Settled with no next iteration"
+  -- Net credit = 10 - 5 = 5 → exactly one 5.0 holding for the receiver.
+  receiverHoldings <- query @CircleStablecoinHolding receiver
+  receiverCid <- case receiverHoldings of
+    [(cid, h)] -> do
+      isNone h.lock === True
+      h.amount === 5.0
+      h.account === basicAccount receiver
+      h.instrumentId === f.instrumentId
+      pure cid
+    _ -> abort "expected exactly one 5.0 holding for net-receiver"
+  TextMap.lookup f.instrumentId.id result.authorizerHoldingCids ===
+    Some [toInterfaceContractId @HoldingV2.Holding receiverCid]
+
+-- | Exact-net-zero allocation with non-empty legs (`ReceiverSide 5 +
+-- `SenderSide 5`) still emits an `EventLog_HoldingsChange` so CIP-0112
+-- consumers can observe the committed transfer legs, even though inputs
+-- and outputs are both empty. Splice's `logHoldingsChange` suppresses
+-- only when all three of `transferLegSides`, `inputHoldingCids`, and
+-- `outputHoldingCids` are empty.
+test_allocation_settle_exact_net_zero_emits_event : Script ()
+test_allocation_settle_exact_net_zero_emits_event = script do
+  f <- setupAllocateFixture "settle-exact-net-zero" False
+  -- Executor is the authorizer, sending 5 and receiving 5 → net 0. No
+  -- backing needed at Allocate; no output at Settle; but both legs must
+  -- surface on the event so parsers can see the settled transfer.
+  let netZeroSpec = AllocationV2.AllocationSpecification with
+        admin = f.instrumentId.admin
+        authorizer = basicAccount f.executor
+        transferLegSides =
+          [ customLeg "leg-in"  AllocationV2.ReceiverSide
+              (basicAccount f.authorizer) 5.0 f.instrumentId.id
+          , customLeg "leg-out" AllocationV2.SenderSide
+              (basicAccount f.authorizer) 5.0 f.instrumentId.id
+          ]
+        settlementDeadline = Some (addRelTime f.now (seconds 60))
+        nextIterationFunding = None
+        committed = False
+        meta = usdcMetadata
+  allocateResult <- submit
+    (actAs f.executor <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = netZeroSpec
+      requestedAt = f.now
+      inputHoldingCids = []
+      extraArgs
+      actors = [f.executor]
+  allocationIfaceCid <- expectCompleted allocateResult
+
+  (result, tree) <- submitResultAndTree
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Settled None -> pure ()
+    _ -> abort "expected Settled with no next iteration"
+  TextMap.toList result.authorizerHoldingCids === []
+
+  -- One event, no inputs, no outputs, but both transfer legs present.
+  [event] <- pure (holdingsChangeEvents tree)
+  assertMovementObservers event
+  event.inputHoldingCids === []
+  event.outputHoldingCids === []
+  sort (map (.transferLegId) event.transferLegSides) === ["leg-in", "leg-out"]

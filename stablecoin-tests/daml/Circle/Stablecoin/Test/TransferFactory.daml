@@ -1,0 +1,1411 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Regular TransferFactory_Transfer settlement and rejection tests.
+module Circle.Stablecoin.Test.TransferFactory where
+
+import DA.Assert ((===))
+import DA.Foldable (foldMap, mapA_)
+import DA.List (sort)
+import DA.Map qualified as Map
+import DA.Optional (isNone, isSome, mapOptional)
+import DA.Set qualified as Set
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Holding.Preapproval
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (
+    assertMovementObservers,
+    commandExtraArgs,
+    createMonitoredTransferEventEmitter,
+    emptyExtraArgs,
+    submitMustFailWithMessage,
+    transferResultMeta,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Circle.Stablecoin.Test.TransferFactory.Common (
+    createPreapproval,
+    exerciseJointTransfer,
+    exerciseTransfer,
+    regularTransfer,
+    requireDisclosure,
+  )
+import Circle.Stablecoin.Instrument.TransferEventEmitter
+import Circle.Api.Stablecoin.TokenSplitV1 qualified as TokenSplitV1
+import Circle.Stablecoin.Transfer.Factory
+import Circle.Stablecoin.Transfer.Instruction
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (basicAccount, reasonFromMeta)
+
+treeChoiceNames : TransactionTree -> [Text]
+treeChoiceNames (TransactionTree events) = concatMap eventChoiceNames events
+
+eventChoiceNames : TreeEvent -> [Text]
+eventChoiceNames (CreatedEvent _) = []
+eventChoiceNames (ExercisedEvent exercisedEvent) =
+  exercisedEvent.choice :: concatMap eventChoiceNames exercisedEvent.childEvents
+
+bootstrapRegular :
+  Party ->
+  Bool ->
+  Set.Set Party ->
+  Script (HoldingV2.InstrumentId, ContractId CircleStablecoinTransferFactory)
+bootstrapRegular admin paused blocklist = script do
+  let instrumentId = usdcInstrumentId admin
+  factoryCid <- submit admin $ createCmd CircleStablecoinTransferFactory with instrumentId
+  _ <- createMonitoredTransferEventEmitter admin instrumentId
+  _ <- submit admin $ createCmd CircleStablecoinState with
+    instrumentId
+    owner = admin
+    masterMinter = admin
+    blocklister = admin
+    unblocklister = admin
+    pauser = admin
+    metadataUpdater = admin
+    enabledMinters = Set.empty
+    minterControllers = Map.empty
+    paused
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  _ <- submit admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId
+    entries = blocklist
+  pure (instrumentId, factoryCid)
+
+createHoldingWith :
+  Party ->
+  Party ->
+  Decimal ->
+  HoldingV2.InstrumentId ->
+  Optional HoldingV2.Lock ->
+  Script (ContractId CircleStablecoinHolding)
+createHoldingWith admin holder amount instrumentId lock =
+  submit (actAs admin <> actAs holder) $ createCmd CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount holder
+    amount
+    lock
+
+createHolding :
+  Party -> Party -> HoldingV2.InstrumentId -> Decimal -> Script (ContractId CircleStablecoinHolding)
+createHolding admin sender instrumentId amount =
+  createHoldingWith admin sender amount instrumentId None
+
+treeExercisedArguments : TransactionTree -> [AnyChoice]
+treeExercisedArguments (TransactionTree events) =
+  concatMap eventExercisedArguments events
+
+eventExercisedArguments : TreeEvent -> [AnyChoice]
+eventExercisedArguments (ExercisedEvent event) =
+  event.argument :: concatMap eventExercisedArguments event.childEvents
+eventExercisedArguments (CreatedEvent _) = []
+
+preapprovalTransfers : TransactionTree -> [Preapproval_Transfer]
+preapprovalTransfers tree =
+  mapOptional
+    (fromAnyChoice @CircleStablecoinHoldingPreapproval @Preapproval_Transfer)
+    (treeExercisedArguments tree)
+
+holdingsChangeEvents : TransactionTree -> [TransferEventsV2.EventLog_HoldingsChange]
+holdingsChangeEvents tree =
+  mapOptional
+    (fromAnyChoice
+      @TransferEventsV2.EventLog
+      @TransferEventsV2.EventLog_HoldingsChange)
+    (treeExercisedArguments tree)
+
+mustFailTransfer :
+  Party ->
+  Party ->
+  ContractId CircleStablecoinTransferFactory ->
+  TransferInstructionV2.Transfer ->
+  Script ()
+mustFailTransfer admin sender factoryCid transfer =
+  submitMustFail (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+
+-- | A transfer by `actors` that must fail with a message containing `needle`.
+transferMustFailWithMessage :
+  Text ->
+  Party ->
+  [Party] ->
+  ContractId CircleStablecoinTransferFactory ->
+  TransferInstructionV2.Transfer ->
+  Script ()
+transferMustFailWithMessage needle admin actors factoryCid transfer =
+  submitMustFailWithMessage needle (actAs admin <> actAs actors) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer
+        actors
+        extraArgs = emptyExtraArgs
+
+-- | Direct path: multi-input transfer with change, then an exact follow-up.
+test_transfer_factory_direct_transfer_with_change : Script ()
+test_transfer_factory_direct_transfer_with_change = script do
+  admin <- allocateParty "direct-admin"
+  sender <- allocateParty "direct-sender"
+  receiver1 <- allocateParty "direct-receiver-1"
+  receiver2 <- allocateParty "direct-receiver-2"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  _ <- createPreapproval admin receiver1 instrumentId
+  _ <- createPreapproval admin receiver2 instrumentId
+  holdingCid1 <- createHolding admin sender instrumentId 60.0
+  holdingCid2 <- createHolding admin sender instrumentId 40.0
+  now <- getTime
+
+  (firstResult, firstTree) <-
+    exerciseTransfer admin sender factoryCid
+      (regularTransfer sender receiver1 instrumentId 70.0 now [holdingCid1, holdingCid2])
+      emptyExtraArgs
+  elem "EventLog_HoldingsChange" (treeChoiceNames firstTree) === True
+  elem "Preapproval_Transfer" (treeChoiceNames firstTree) === True
+  None <- queryContractId sender holdingCid1
+  None <- queryContractId sender holdingCid2
+  [(receiver1Cid, receiver1Holding)] <- query @CircleStablecoinHolding receiver1
+  receiver1Holding === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount receiver1
+    amount = 70.0
+    lock = None
+  firstResult.meta === transferResultMeta sender receiver1 usdcMetadata
+  firstResult.output === TransferInstructionV2.TransferInstructionResult_Completed with
+    receiverHoldingCids = [toInterfaceContractId receiver1Cid]
+  [(changeCid, change)] <- query @CircleStablecoinHolding sender
+  change === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount sender
+    amount = 30.0
+    lock = None
+  firstResult.senderChangeCids === [toInterfaceContractId changeCid]
+  [senderChange, receiverChange] <- pure (holdingsChangeEvents firstTree)
+  mapA_ assertMovementObservers [senderChange, receiverChange]
+  senderChange.inputHoldingCids ===
+    [toInterfaceContractId holdingCid1, toInterfaceContractId holdingCid2]
+  senderChange.outputHoldingCids === [toInterfaceContractId changeCid]
+  receiverChange.inputHoldingCids === []
+  receiverChange.outputHoldingCids === [toInterfaceContractId receiver1Cid]
+
+  (secondResult, secondTree) <-
+    exerciseTransfer admin sender factoryCid
+      (regularTransfer sender receiver2 instrumentId 30.0 now [changeCid])
+      emptyExtraArgs
+  elem "EventLog_HoldingsChange" (treeChoiceNames secondTree) === True
+  None <- queryContractId sender changeCid
+  [] <- query @CircleStablecoinHolding sender
+  [(receiver2Cid, receiver2Holding)] <- query @CircleStablecoinHolding receiver2
+  receiver2Holding === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount receiver2
+    amount = 30.0
+    lock = None
+  secondResult.senderChangeCids === []
+  [senderChange2, receiverChange2] <- pure (holdingsChangeEvents secondTree)
+  senderChange2.inputHoldingCids === [toInterfaceContractId changeCid]
+  senderChange2.outputHoldingCids === []
+  receiverChange2.outputHoldingCids === [toInterfaceContractId receiver2Cid]
+  Some stillHeld <- queryContractId receiver1 receiver1Cid
+  stillHeld.amount === 70.0
+  pure ()
+
+-- | Direct path forwards factory extraArgs onto Preapproval_Transfer.
+test_transfer_factory_direct_transfer_forwards_extra_args : Script ()
+test_transfer_factory_direct_transfer_forwards_extra_args = script do
+  admin <- allocateParty "extra-args-admin"
+  sender <- allocateParty "extra-args-sender"
+  receiver <- allocateParty "extra-args-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  _ <- createPreapproval admin receiver instrumentId
+  holdingCid <- createHolding admin sender instrumentId 40.0
+  now <- getTime
+  let extraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = Metadata with
+          values = TextMap.singleton "circle-command-id" "regular-transfer-id"
+  (result, tree) <-
+    exerciseTransfer admin sender factoryCid
+      (regularTransfer sender receiver instrumentId 40.0 now [holdingCid])
+      extraArgs
+  result.senderChangeCids === []
+  [preapprovalArg] <- pure (preapprovalTransfers tree)
+  preapprovalArg.transfer.amount === 40.0
+  preapprovalArg.extraArgs.meta === extraArgs.meta
+  pure ()
+
+-- | A transfer to the admin is rejected before any inputs are locked: the
+-- admin cannot own a holding, so a two-step instruction to it could never be
+-- accepted.
+test_transfer_factory_rejects_admin_receiver : Script ()
+test_transfer_factory_rejects_admin_receiver = script do
+  admin <- allocateParty "admin-receiver-admin"
+  sender <- allocateParty "admin-receiver-sender"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid <- createHolding admin sender instrumentId 10.0
+  now <- getTime
+  submitMustFailWithMessage "transfer receiver cannot be the instrument admin"
+    (actAs admin <> actAs sender) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory factoryCid)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer = regularTransfer sender admin instrumentId 10.0 now [holdingCid]
+        actors = [sender]
+        extraArgs = emptyExtraArgs
+  Some holding <- queryContractId sender holdingCid
+  holding.lock === None
+  [] <- query @CircleStablecoinTransferInstruction sender
+  pure ()
+
+-- | Joint sender+receiver actors complete in one step without preapproval.
+test_transfer_factory_joint_actors_settle_direct : Script ()
+test_transfer_factory_joint_actors_settle_direct = script do
+  admin <- allocateParty "joint-admin"
+  sender <- allocateParty "joint-sender"
+  receiver <- allocateParty "joint-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid <- createHolding admin sender instrumentId 40.0
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 40.0 now [holdingCid]
+  (result, tree) <-
+    exerciseJointTransfer admin sender receiver factoryCid transfer emptyExtraArgs
+  elem "EventLog_HoldingsChange" (treeChoiceNames tree) === True
+  elem "Preapproval_Transfer" (treeChoiceNames tree) === False
+  None <- queryContractId sender holdingCid
+  [] <- query @CircleStablecoinTransferInstruction sender
+  [] <- query @CircleStablecoinHolding sender
+  [(receiverCid, receiverHolding)] <- query @CircleStablecoinHolding receiver
+  receiverHolding === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount receiver
+    amount = 40.0
+    lock = None
+  result.senderChangeCids === []
+  result.meta === transferResultMeta sender receiver usdcMetadata
+  result.output === TransferInstructionV2.TransferInstructionResult_Completed with
+    receiverHoldingCids = [toInterfaceContractId receiverCid]
+  [senderChange, receiverChange] <- pure (holdingsChangeEvents tree)
+  senderChange.inputHoldingCids === [toInterfaceContractId holdingCid]
+  senderChange.outputHoldingCids === []
+  receiverChange.inputHoldingCids === []
+  receiverChange.outputHoldingCids === [toInterfaceContractId receiverCid]
+  pure ()
+
+-- | Self-transfer completes in one step: the sender is also the receiver.
+test_transfer_factory_self_transfer_settles_direct : Script ()
+test_transfer_factory_self_transfer_settles_direct = script do
+  admin <- allocateParty "self-admin"
+  owner <- allocateParty "self-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid <- createHolding admin owner instrumentId 25.0
+  now <- getTime
+  (result, tree) <-
+    exerciseTransfer admin owner factoryCid
+      (regularTransfer owner owner instrumentId 25.0 now [holdingCid])
+      emptyExtraArgs
+  elem "EventLog_HoldingsChange" (treeChoiceNames tree) === True
+  elem "Preapproval_Transfer" (treeChoiceNames tree) === False
+  None <- queryContractId owner holdingCid
+  [] <- query @CircleStablecoinTransferInstruction owner
+  [(selfCid, selfHolding)] <- query @CircleStablecoinHolding owner
+  selfHolding === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount owner
+    amount = 25.0
+    lock = None
+  result.senderChangeCids === []
+  result.output === TransferInstructionV2.TransferInstructionResult_Completed with
+    receiverHoldingCids = [toInterfaceContractId selfCid]
+  [selfChange] <- pure (holdingsChangeEvents tree)
+  selfChange.inputHoldingCids === [toInterfaceContractId holdingCid]
+  selfChange.outputHoldingCids === [toInterfaceContractId selfCid]
+  length selfChange.transferLegSides === 2
+  pure ()
+
+-- | Transaction-kind, sender and receiver on a completed result are set by
+-- the registry: caller values under the same keys do not displace them, and
+-- the caller's other entries are preserved.
+test_transfer_factory_caller_cannot_forge_tx_history : Script ()
+test_transfer_factory_caller_cannot_forge_tx_history = script do
+  admin <- allocateParty "forge-admin"
+  sender <- allocateParty "forge-sender"
+  receiver <- allocateParty "forge-receiver"
+  impostor <- allocateParty "forge-impostor"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  _ <- createPreapproval admin receiver instrumentId
+  holdingCid <- createHolding admin sender instrumentId 30.0
+  now <- getTime
+  let forged = Metadata with
+        values = TextMap.fromList
+          [ ("splice.lfdecentralizedtrust.org/tx-kind", "mint")
+          , ("splice.lfdecentralizedtrust.org/sender", partyToText impostor)
+          , ("circle-command-id", "forge-command-id")
+          ]
+      transfer = (regularTransfer sender receiver instrumentId 30.0 now [holdingCid])
+        with meta = forged
+  (result, _) <- exerciseTransfer admin sender factoryCid transfer emptyExtraArgs
+  TextMap.lookup "splice.lfdecentralizedtrust.org/tx-kind" result.meta.values
+    === Some "transfer"
+  TextMap.lookup "splice.lfdecentralizedtrust.org/sender" result.meta.values
+    === Some (partyToText sender)
+  TextMap.lookup "splice.lfdecentralizedtrust.org/receiver" result.meta.values
+    === Some (partyToText receiver)
+  TextMap.lookup "circle-command-id" result.meta.values === Some "forge-command-id"
+  pure ()
+
+-- | Two-step path: no preapproval, aggregates inputs, locks exactly
+-- `transfer.amount`, returns the remainder as unlocked change on Pending.
+test_transfer_factory_two_step_locks_inputs : Script ()
+test_transfer_factory_two_step_locks_inputs = script do
+  admin <- allocateParty "twostep-admin"
+  sender <- allocateParty "twostep-sender"
+  receiver <- allocateParty "twostep-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid1 <- createHolding admin sender instrumentId 20.0
+  holdingCid2 <- createHolding admin sender instrumentId 25.0
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 30.0 now [holdingCid1, holdingCid2]
+  (result, tree) <- exerciseTransfer admin sender factoryCid transfer emptyExtraArgs
+  elem "EventLog_HoldingsChange" (treeChoiceNames tree) === True
+  elem "Preapproval_Transfer" (treeChoiceNames tree) === False
+  None <- queryContractId sender holdingCid1
+  None <- queryContractId sender holdingCid2
+  [(instructionCid, instruction)] <- query @CircleStablecoinTransferInstruction sender
+  Some _ <- queryContractId receiver instructionCid
+  result.meta === usdcMetadata
+  result.output === TransferInstructionV2.TransferInstructionResult_Pending with
+    transferInstructionCid = toInterfaceContractId instructionCid
+  -- Sender now has exactly two holdings: one locked at transfer.amount,
+  -- one unlocked change for the remainder.
+  senderHoldings <- query @CircleStablecoinHolding sender
+  length senderHoldings === 2
+  let locked = filter (\(_, h) -> isSome h.lock) senderHoldings
+      unlocked = filter (\(_, h) -> isNone h.lock) senderHoldings
+  [(lockedCid, lockedHolding)] <- pure locked
+  [(changeCid, changeHolding)] <- pure unlocked
+  lockedHolding.amount === 30.0
+  changeHolding.amount === 15.0
+  instruction.inputHoldingCids === [lockedCid]
+  instruction.transfer.inputHoldingCids === [toInterfaceContractId lockedCid]
+  result.senderChangeCids === [toInterfaceContractId changeCid]
+  let expectedContext = Some ("transfer to " <> show receiver)
+  case lockedHolding.lock of
+    None -> error "two-step transfer must lock the aggregated holding"
+    Some lock -> do
+      Set.fromList lock.holders === Set.fromList [admin, sender]
+      lock.expiresAt === Some transfer.executeBefore
+      lock.expiresAfter === None
+      lock.context === expectedContext
+  [lockEvent] <- pure (holdingsChangeEvents tree)
+  assertMovementObservers lockEvent
+  lockEvent.account === basicAccount sender
+  lockEvent.transferLegSides === []
+  lockEvent.inputHoldingCids === transfer.inputHoldingCids
+  Set.fromList lockEvent.outputHoldingCids === Set.fromList
+    [ toInterfaceContractId @HoldingV2.Holding lockedCid
+    , toInterfaceContractId @HoldingV2.Holding changeCid
+    ]
+  reasonFromMeta lockEvent.extraArgs.meta === "lock for transfer to " <> show receiver
+
+-- | Withdraw of a factory two-step instruction restores unlocked inputs.
+test_transfer_factory_two_step_withdraw_restores_inputs : Script ()
+test_transfer_factory_two_step_withdraw_restores_inputs = script do
+  admin <- allocateParty "twostep-withdraw-admin"
+  sender <- allocateParty "twostep-withdraw-sender"
+  receiver <- allocateParty "twostep-withdraw-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid1 <- createHolding admin sender instrumentId 20.0
+  holdingCid2 <- createHolding admin sender instrumentId 25.0
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 30.0 now [holdingCid1, holdingCid2]
+  (pending, _) <- exerciseTransfer admin sender factoryCid transfer emptyExtraArgs
+  instructionIfaceCid <- case pending.output of
+    TransferInstructionV2.TransferInstructionResult_Pending cid -> pure cid
+    _ -> abort "expected Pending"
+  [(instructionCid, instruction)] <- query @CircleStablecoinTransferInstruction sender
+  Some (emitterCid, _) <- queryByKey @CircleStablecoinTransferEventEmitter admin instrumentId
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState admin instrumentId
+  emitterDisclosure <- requireDisclosure admin emitterCid
+  stateDisclosure <- requireDisclosure admin stateCid
+  let extraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = Metadata with
+          values = TextMap.singleton "circle-command-id" "withdraw-id"
+
+  (result, tree) <-
+    submitResultAndTree
+      (actAs sender <> disclose stateDisclosure <> disclose emitterDisclosure) $
+    exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Withdraw with
+      actors = [sender]
+      extraArgs
+  result.output === TransferInstructionV2.TransferInstructionResult_Failed
+  result.meta === extraArgs.meta
+  None <- queryContractId sender instructionCid
+  mapA_ (\cid -> do
+    None <- queryContractId sender cid
+    pure ()) instruction.inputHoldingCids
+  [] <- query @CircleStablecoinHolding receiver
+
+  -- Withdraw unlocks the single locked holding (transfer.amount) into one
+  -- unlocked holding. The pre-split change from Pending time (15 USDC)
+  -- is still on the sender.
+  unlocked <- mapA (\cid -> do
+    Some holding <-
+      queryContractId sender (fromInterfaceContractId @CircleStablecoinHolding cid)
+    holding.account === basicAccount sender
+    holding.instrumentId === instrumentId
+    holding.lock === None
+    pure holding.amount) result.senderChangeCids
+  unlocked === [30.0]
+  senderHoldings <- query @CircleStablecoinHolding sender
+  sort (map (\(_, h) -> h.amount) senderHoldings) === [15.0, 30.0]
+
+  [unlockChange] <- pure (holdingsChangeEvents tree)
+  unlockChange.account === basicAccount sender
+  unlockChange.transferLegSides === []
+  unlockChange.inputHoldingCids ===
+    map (toInterfaceContractId @HoldingV2.Holding) instruction.inputHoldingCids
+  unlockChange.outputHoldingCids === result.senderChangeCids
+  reasonFromMeta unlockChange.extraArgs.meta ===
+    "unlocked after transfer to " <> show receiver <> " was withdrawn"
+  pure ()
+
+-- | Factory two-step Accept: pending returns pre-split change immediately;
+-- Accept settles the single locked holding to the receiver with no
+-- additional change on the sender side.
+test_transfer_factory_two_step_accept_completes_with_change : Script ()
+test_transfer_factory_two_step_accept_completes_with_change = script do
+  admin <- allocateParty "twostep-accept-admin"
+  sender <- allocateParty "twostep-accept-sender"
+  receiver <- allocateParty "twostep-accept-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid1 <- createHolding admin sender instrumentId 20.0
+  holdingCid2 <- createHolding admin sender instrumentId 25.0
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 30.0 now [holdingCid1, holdingCid2]
+  (pendingResult, pendingTree) <-
+    exerciseTransfer admin sender factoryCid transfer emptyExtraArgs
+  elem "EventLog_HoldingsChange" (treeChoiceNames pendingTree) === True
+  [(instructionCid, instruction)] <- query @CircleStablecoinTransferInstruction sender
+  pendingResult.output === TransferInstructionV2.TransferInstructionResult_Pending with
+    transferInstructionCid = toInterfaceContractId instructionCid
+  let lockedCids = instruction.inputHoldingCids
+  length lockedCids === 1
+  -- Pending already returned the pre-split change (45 - 30 = 15).
+  length pendingResult.senderChangeCids === 1
+
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState admin instrumentId
+  Some (emitterCid, _) <- queryByKey @CircleStablecoinTransferEventEmitter admin instrumentId
+  Some (blocklistCid, _) <- queryByKey @CircleStablecoinBlocklist admin instrumentId
+  stateDisclosure <- requireDisclosure admin stateCid
+  emitterDisclosure <- requireDisclosure admin emitterCid
+  blocklistDisclosure <- requireDisclosure admin blocklistCid
+  holdingDisclosures <- mapA (requireDisclosure admin) lockedCids
+  let extraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = Metadata with
+          values = TextMap.singleton "circle-command-id" "accept-id"
+  (result, tree) <-
+    submitResultAndTree
+      ( actAs receiver
+          <> disclose stateDisclosure
+          <> disclose emitterDisclosure
+          <> disclose blocklistDisclosure
+          <> discloseMany holdingDisclosures
+      ) $
+      exerciseCmd
+        (toInterfaceContractId @TransferInstructionV2.TransferInstruction instructionCid)
+        TransferInstructionV2.TransferInstruction_Accept with
+          actors = [receiver]
+          extraArgs
+  elem "EventLog_HoldingsChange" (treeChoiceNames tree) === True
+  None <- queryContractId sender instructionCid
+  mapA_ (\cid -> do
+    None <- queryContractId sender cid
+    pure ()) lockedCids
+  [(receiverCid, receiverHolding)] <- query @CircleStablecoinHolding receiver
+  receiverHolding === CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount receiver
+    amount = 30.0
+    lock = None
+  -- Sender's pre-split change from Pending time is unchanged; Accept
+  -- creates no new sender-side output.
+  [(_, senderRemaining)] <- query @CircleStablecoinHolding sender
+  senderRemaining.amount === 15.0
+  isNone senderRemaining.lock === True
+  result.meta === transferResultMeta sender receiver extraArgs.meta
+  result.output === TransferInstructionV2.TransferInstructionResult_Completed with
+    receiverHoldingCids = [toInterfaceContractId receiverCid]
+  result.senderChangeCids === []
+  [senderChange, receiverChange] <- pure (holdingsChangeEvents tree)
+  senderChange.inputHoldingCids ===
+    map (toInterfaceContractId @HoldingV2.Holding) lockedCids
+  senderChange.outputHoldingCids === []
+  receiverChange.outputHoldingCids === [toInterfaceContractId receiverCid]
+  pure ()
+
+-- | Accept after executeBefore leaves the factory instruction.
+test_transfer_factory_two_step_accept_rejects_expired : Script ()
+test_transfer_factory_two_step_accept_rejects_expired = script do
+  admin <- allocateParty "twostep-expired-admin"
+  sender <- allocateParty "twostep-expired-sender"
+  receiver <- allocateParty "twostep-expired-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid <- createHolding admin sender instrumentId 10.0
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 10.0 now [holdingCid]
+  (pendingResult, _) <- exerciseTransfer admin sender factoryCid transfer emptyExtraArgs
+  [(instructionCid, instruction)] <- query @CircleStablecoinTransferInstruction sender
+  pendingResult.output === TransferInstructionV2.TransferInstructionResult_Pending with
+    transferInstructionCid = toInterfaceContractId instructionCid
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState admin instrumentId
+  Some (emitterCid, _) <- queryByKey @CircleStablecoinTransferEventEmitter admin instrumentId
+  stateDisclosure <- requireDisclosure admin stateCid
+  emitterDisclosure <- requireDisclosure admin emitterCid
+  holdingDisclosures <- mapA (requireDisclosure admin) instruction.inputHoldingCids
+  setTime (addRelTime now (seconds 61))
+  submitMustFail
+    ( actAs receiver
+        <> disclose stateDisclosure
+        <> disclose emitterDisclosure
+        <> discloseMany holdingDisclosures
+    ) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferInstruction instructionCid)
+      TransferInstructionV2.TransferInstruction_Accept with
+        actors = [receiver]
+        extraArgs = emptyExtraArgs
+  Some _ <- queryContractId sender instructionCid
+  mapA_ (\cid -> do
+    Some locked <- queryContractId sender cid
+    Some _ <- pure locked.lock
+    pure ()) instruction.inputHoldingCids
+  [] <- query @CircleStablecoinHolding receiver
+  pure ()
+
+-- | Unauthorized withdraw leaves the factory lock in place.
+test_transfer_factory_two_step_withdraw_rejects_unauthorized : Script ()
+test_transfer_factory_two_step_withdraw_rejects_unauthorized = script do
+  admin <- allocateParty "twostep-withdraw-unauth-admin"
+  sender <- allocateParty "twostep-withdraw-unauth-sender"
+  receiver <- allocateParty "twostep-withdraw-unauth-receiver"
+  outsider <- allocateParty "twostep-withdraw-unauth-outsider"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid <- createHolding admin sender instrumentId 10.0
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 10.0 now [holdingCid]
+  (pending, _) <- exerciseTransfer admin sender factoryCid transfer emptyExtraArgs
+  instructionIfaceCid <- case pending.output of
+    TransferInstructionV2.TransferInstructionResult_Pending cid -> pure cid
+    _ -> abort "expected Pending"
+  [(instructionCid, instruction)] <- query @CircleStablecoinTransferInstruction sender
+  let withdraw actors =
+        exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Withdraw with
+          actors
+          extraArgs = emptyExtraArgs
+
+  submitMustFail receiver $ withdraw [receiver]
+  submitMustFail outsider $ withdraw [outsider]
+  submitMustFail admin $ withdraw [admin]
+  submitMustFail sender $ withdraw []
+  submitMustFail sender $ withdraw [receiver]
+  submitMustFail sender $ withdraw [sender, receiver]
+  submitMustFail receiver $ withdraw [sender]
+
+  Some stillPending <- queryContractId sender instructionCid
+  stillPending.inputHoldingCids === instruction.inputHoldingCids
+  mapA_ (\cid -> do
+    Some locked <- queryContractId sender cid
+    locked.amount === 10.0
+    locked.account === basicAccount sender
+    case locked.lock of
+      None -> abort "expected locked holding"
+      Some lock -> do
+        Set.fromList lock.holders === Set.fromList [admin, sender]
+        lock.expiresAt === Some transfer.executeBefore
+        lock.expiresAfter === None
+        lock.context === Some ("transfer to " <> show receiver)) instruction.inputHoldingCids
+  pure ()
+
+-- | Paused, blocklisted, underfunded, and zero-amount transfers reject.
+test_transfer_factory_regular_transfer_rejections : Script ()
+test_transfer_factory_regular_transfer_rejections = script do
+  pausedAdmin <- allocateParty "reject-paused-admin"
+  pausedSender <- allocateParty "reject-paused-sender"
+  pausedReceiver <- allocateParty "reject-paused-receiver"
+  (pausedInstrumentId, pausedFactory) <-
+    bootstrapRegular pausedAdmin True Set.empty
+  _ <- createPreapproval pausedAdmin pausedReceiver pausedInstrumentId
+  pausedHolding <- createHolding pausedAdmin pausedSender pausedInstrumentId 10.0
+  now <- getTime
+  mustFailTransfer pausedAdmin pausedSender pausedFactory $
+    regularTransfer pausedSender pausedReceiver pausedInstrumentId 5.0 now [pausedHolding]
+
+  senderBlockedAdmin <- allocateParty "reject-sender-blocked-admin"
+  blockedSender <- allocateParty "reject-blocked-sender"
+  senderBlockedReceiver <- allocateParty "reject-sender-blocked-receiver"
+  (senderBlockedInstrumentId, senderBlockedFactory) <-
+    bootstrapRegular senderBlockedAdmin False (Set.singleton blockedSender)
+  _ <- createPreapproval senderBlockedAdmin senderBlockedReceiver senderBlockedInstrumentId
+  senderBlockedHolding <-
+    createHolding senderBlockedAdmin blockedSender senderBlockedInstrumentId 10.0
+  transferMustFailWithMessage "is blocklisted"
+    senderBlockedAdmin [blockedSender] senderBlockedFactory $
+    regularTransfer
+      blockedSender senderBlockedReceiver senderBlockedInstrumentId 5.0 now [senderBlockedHolding]
+
+  receiverBlockedAdmin <- allocateParty "reject-receiver-blocked-admin"
+  receiverBlockedSender <- allocateParty "reject-receiver-blocked-sender"
+  blockedReceiver <- allocateParty "reject-blocked-receiver"
+  (receiverBlockedInstrumentId, receiverBlockedFactory) <-
+    bootstrapRegular receiverBlockedAdmin False (Set.singleton blockedReceiver)
+  _ <- createPreapproval receiverBlockedAdmin blockedReceiver receiverBlockedInstrumentId
+  receiverBlockedHolding <-
+    createHolding receiverBlockedAdmin receiverBlockedSender receiverBlockedInstrumentId 10.0
+  transferMustFailWithMessage "is blocklisted"
+    receiverBlockedAdmin [receiverBlockedSender] receiverBlockedFactory $
+    regularTransfer
+      receiverBlockedSender blockedReceiver receiverBlockedInstrumentId 5.0 now
+      [receiverBlockedHolding]
+
+  underfundedAdmin <- allocateParty "reject-underfunded-admin"
+  underfundedSender <- allocateParty "reject-underfunded-sender"
+  underfundedReceiver <- allocateParty "reject-underfunded-receiver"
+  (underfundedInstrumentId, underfundedFactory) <-
+    bootstrapRegular underfundedAdmin False Set.empty
+  _ <- createPreapproval underfundedAdmin underfundedReceiver underfundedInstrumentId
+  underfundedHolding <-
+    createHolding underfundedAdmin underfundedSender underfundedInstrumentId 10.0
+  mustFailTransfer underfundedAdmin underfundedSender underfundedFactory $
+    regularTransfer
+      underfundedSender underfundedReceiver underfundedInstrumentId 25.0 now [underfundedHolding]
+  zeroHolding <- createHolding underfundedAdmin underfundedSender underfundedInstrumentId 10.0
+  mustFailTransfer underfundedAdmin underfundedSender underfundedFactory $
+    regularTransfer
+      underfundedSender underfundedReceiver underfundedInstrumentId 0.0 now [zeroHolding]
+  pure ()
+
+-- | The co-signed and two-step branches check the blocklist too; the
+-- rejection cases above all go through a preapproval.
+test_transfer_factory_blocklist_on_cosign_and_two_step : Script ()
+test_transfer_factory_blocklist_on_cosign_and_two_step = script do
+  admin <- allocateParty "blocklist-branches-admin"
+  sender <- allocateParty "blocklist-branches-sender"
+  receiver <- allocateParty "blocklist-branches-receiver"
+  blockedSender <- allocateParty "blocklist-branches-blocked-sender"
+  blockedReceiver <- allocateParty "blocklist-branches-blocked-receiver"
+  (instrumentId, factoryCid) <-
+    bootstrapRegular admin False (Set.fromList [blockedSender, blockedReceiver])
+  senderHolding <- createHolding admin sender instrumentId 10.0
+  blockedHolding <- createHolding admin blockedSender instrumentId 10.0
+  now <- getTime
+  let fromBlocked =
+        regularTransfer blockedSender receiver instrumentId 5.0 now [blockedHolding]
+      toBlocked =
+        regularTransfer sender blockedReceiver instrumentId 5.0 now [senderHolding]
+  -- Receiver co-signs and has no preapproval: settles in the factory.
+  transferMustFailWithMessage "is blocklisted"
+    admin [receiver, blockedSender] factoryCid fromBlocked
+  transferMustFailWithMessage "is blocklisted"
+    admin [blockedReceiver, sender] factoryCid toBlocked
+  -- Sender alone, receiver without a preapproval: two-step.
+  transferMustFailWithMessage "is blocklisted"
+    admin [blockedSender] factoryCid fromBlocked
+  transferMustFailWithMessage "is blocklisted"
+    admin [sender] factoryCid toBlocked
+  Some _ <- queryContractId sender senderHolding
+  Some _ <- queryContractId blockedSender blockedHolding
+  [] <- query @CircleStablecoinTransferInstruction admin
+  pure ()
+
+-- | Direct and two-step transfers reject duplicate input holding CIDs.
+test_transfer_factory_regular_transfer_rejects_duplicate_inputs : Script ()
+test_transfer_factory_regular_transfer_rejects_duplicate_inputs = script do
+  admin <- allocateParty "reject-duplicate-admin"
+  sender <- allocateParty "reject-duplicate-sender"
+  directReceiver <- allocateParty "reject-duplicate-direct-receiver"
+  twoStepReceiver <- allocateParty "reject-duplicate-twostep-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  _ <- createPreapproval admin directReceiver instrumentId
+  holdingCid <- createHolding admin sender instrumentId 10.0
+  now <- getTime
+
+  mustFailTransfer admin sender factoryCid $
+    regularTransfer sender directReceiver instrumentId 15.0 now
+      [holdingCid, holdingCid]
+  mustFailTransfer admin sender factoryCid $
+    regularTransfer sender twoStepReceiver instrumentId 15.0 now
+      [holdingCid, holdingCid]
+
+  Some _ <- queryContractId sender holdingCid
+  [] <- query @CircleStablecoinTransferInstruction sender
+  pure ()
+
+-- | A two-step transfer validates its inputs before locking them: present,
+-- unique, the sender's own, unlocked, and covering the amount.
+test_transfer_factory_two_step_validates_inputs : Script ()
+test_transfer_factory_two_step_validates_inputs = script do
+  admin <- allocateParty "twostep-inputs-admin"
+  sender <- allocateParty "twostep-inputs-sender"
+  receiver <- allocateParty "twostep-inputs-receiver"
+  other <- allocateParty "twostep-inputs-other"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid <- createHolding admin sender instrumentId 10.0
+  foreignCid <- createHolding admin other instrumentId 10.0
+  lockedCid <- createHoldingWith admin sender 10.0 instrumentId $
+    Some HoldingV2.Lock with
+      holders = [sender]
+      expiresAt = None
+      expiresAfter = None
+      context = Some "allocation"
+  now <- getTime
+  let mustFailWith needle amount inputCids =
+        transferMustFailWithMessage needle admin [sender] factoryCid $
+          regularTransfer sender receiver instrumentId amount now inputCids
+  mustFailWith "transfer inputs are required" 5.0 []
+  mustFailWith "transfer input holdings must be unique" 5.0 [holdingCid, holdingCid]
+  mustFailWith "transfer input holdings must belong to the sender" 5.0 [foreignCid]
+  mustFailWith "transfer input holdings must be unlocked" 5.0 [lockedCid]
+  mustFailWith "insufficient input holdings for transfer" 15.0 [holdingCid]
+  Some _ <- queryContractId sender holdingCid
+  [] <- query @CircleStablecoinTransferInstruction sender
+  pure ()
+
+-- | Wrong actors, foreign/locked/wrong-instrument inputs, and a missing
+-- event emitter reject a regular transfer.
+test_transfer_factory_regular_transfer_rejects_invalid_inputs : Script ()
+test_transfer_factory_regular_transfer_rejects_invalid_inputs = script do
+  now <- getTime
+
+  wrongActorsAdmin <- allocateParty "reject-wrong-actors-admin"
+  wrongActorsSender <- allocateParty "reject-wrong-actors-sender"
+  wrongActorsReceiver <- allocateParty "reject-wrong-actors-receiver"
+  other <- allocateParty "reject-wrong-actors-other"
+  (wrongActorsInstrumentId, wrongActorsFactory) <-
+    bootstrapRegular wrongActorsAdmin False Set.empty
+  _ <- createPreapproval wrongActorsAdmin wrongActorsReceiver wrongActorsInstrumentId
+  wrongActorsHolding <-
+    createHolding wrongActorsAdmin wrongActorsSender wrongActorsInstrumentId 10.0
+  submitMustFail
+    (actAs wrongActorsAdmin <> actAs wrongActorsSender <> actAs other) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory wrongActorsFactory)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer =
+          regularTransfer
+            wrongActorsSender wrongActorsReceiver wrongActorsInstrumentId 5.0 now
+            [wrongActorsHolding]
+        actors = [wrongActorsSender, other]
+        extraArgs = emptyExtraArgs
+  submitMustFail
+    (actAs wrongActorsAdmin <> actAs wrongActorsReceiver) $
+    exerciseCmd
+      (toInterfaceContractId @TransferInstructionV2.TransferFactory wrongActorsFactory)
+      TransferInstructionV2.TransferFactory_Transfer with
+        transfer =
+          regularTransfer
+            wrongActorsSender wrongActorsReceiver wrongActorsInstrumentId 5.0 now
+            [wrongActorsHolding]
+        actors = [wrongActorsReceiver]
+        extraArgs = emptyExtraArgs
+  Some _ <- queryContractId wrongActorsSender wrongActorsHolding
+
+  foreignAdmin <- allocateParty "reject-foreign-admin"
+  foreignSender <- allocateParty "reject-foreign-sender"
+  foreignReceiver <- allocateParty "reject-foreign-receiver"
+  foreignOther <- allocateParty "reject-foreign-other"
+  (foreignInstrumentId, foreignFactory) <-
+    bootstrapRegular foreignAdmin False Set.empty
+  _ <- createPreapproval foreignAdmin foreignReceiver foreignInstrumentId
+  foreignHolding <- createHolding foreignAdmin foreignOther foreignInstrumentId 10.0
+  mustFailTransfer foreignAdmin foreignSender foreignFactory $
+    regularTransfer
+      foreignSender foreignReceiver foreignInstrumentId 5.0 now [foreignHolding]
+  Some _ <- queryContractId foreignOther foreignHolding
+
+  lockedAdmin <- allocateParty "reject-locked-admin"
+  lockedSender <- allocateParty "reject-locked-sender"
+  lockedReceiver <- allocateParty "reject-locked-receiver"
+  (lockedInstrumentId, lockedFactory) <-
+    bootstrapRegular lockedAdmin False Set.empty
+  _ <- createPreapproval lockedAdmin lockedReceiver lockedInstrumentId
+  let lock = Some HoldingV2.Lock with
+        holders = [lockedSender]
+        expiresAt = None
+        expiresAfter = None
+        context = Some "allocation"
+  lockedHolding <-
+    createHoldingWith lockedAdmin lockedSender 10.0 lockedInstrumentId lock
+  mustFailTransfer lockedAdmin lockedSender lockedFactory $
+    regularTransfer
+      lockedSender lockedReceiver lockedInstrumentId 5.0 now [lockedHolding]
+  Some _ <- queryContractId lockedSender lockedHolding
+
+  wrongInstrumentAdmin <- allocateParty "reject-wrong-instrument-admin"
+  wrongInstrumentSender <- allocateParty "reject-wrong-instrument-sender"
+  wrongInstrumentReceiver <- allocateParty "reject-wrong-instrument-receiver"
+  (wrongInstrumentId, wrongInstrumentFactory) <-
+    bootstrapRegular wrongInstrumentAdmin False Set.empty
+  _ <- createPreapproval wrongInstrumentAdmin wrongInstrumentReceiver wrongInstrumentId
+  let eurc = HoldingV2.InstrumentId with admin = wrongInstrumentAdmin; id = "EURC"
+  wrongInstrumentHolding <-
+    createHoldingWith wrongInstrumentAdmin wrongInstrumentSender 10.0 eurc None
+  mustFailTransfer wrongInstrumentAdmin wrongInstrumentSender wrongInstrumentFactory $
+    regularTransfer
+      wrongInstrumentSender wrongInstrumentReceiver wrongInstrumentId 5.0 now
+      [wrongInstrumentHolding]
+  Some _ <- queryContractId wrongInstrumentSender wrongInstrumentHolding
+
+  missingEmitterAdmin <- allocateParty "reject-missing-emitter-admin"
+  missingEmitterSender <- allocateParty "reject-missing-emitter-sender"
+  missingEmitterReceiver <- allocateParty "reject-missing-emitter-receiver"
+  let missingEmitterInstrumentId = usdcInstrumentId missingEmitterAdmin
+  missingEmitterFactory <-
+    submit missingEmitterAdmin $
+      createCmd CircleStablecoinTransferFactory with
+        instrumentId = missingEmitterInstrumentId
+  _ <- submit missingEmitterAdmin $ createCmd CircleStablecoinState with
+    instrumentId = missingEmitterInstrumentId
+    owner = missingEmitterAdmin
+    masterMinter = missingEmitterAdmin
+    blocklister = missingEmitterAdmin
+    unblocklister = missingEmitterAdmin
+    pauser = missingEmitterAdmin
+    metadataUpdater = missingEmitterAdmin
+    enabledMinters = Set.empty
+    minterControllers = Map.empty
+    paused = False
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  _ <- submit missingEmitterAdmin $ createCmd CircleStablecoinBlocklist with
+    instrumentId = missingEmitterInstrumentId
+    entries = Set.empty
+  _ <- createPreapproval missingEmitterAdmin missingEmitterReceiver missingEmitterInstrumentId
+  missingEmitterHolding <-
+    createHolding missingEmitterAdmin missingEmitterSender missingEmitterInstrumentId 10.0
+  mustFailTransfer missingEmitterAdmin missingEmitterSender missingEmitterFactory $
+    regularTransfer
+      missingEmitterSender missingEmitterReceiver missingEmitterInstrumentId 5.0 now
+      [missingEmitterHolding]
+  Some _ <- queryContractId missingEmitterSender missingEmitterHolding
+
+  reservedMetaAdmin <- allocateParty "reject-reserved-meta-admin"
+  reservedMetaSender <- allocateParty "reject-reserved-meta-sender"
+  reservedMetaReceiver <- allocateParty "reject-reserved-meta-receiver"
+  (reservedMetaInstrumentId, reservedMetaFactory) <-
+    bootstrapRegular reservedMetaAdmin False Set.empty
+  _ <- createPreapproval reservedMetaAdmin reservedMetaReceiver reservedMetaInstrumentId
+  reservedMetaHolding <-
+    createHolding reservedMetaAdmin reservedMetaSender reservedMetaInstrumentId 10.0
+  let reservedMetaTransfer =
+        (regularTransfer
+          reservedMetaSender reservedMetaReceiver reservedMetaInstrumentId 5.0 now
+          [reservedMetaHolding]) with
+          meta = Metadata with
+            values = TextMap.singleton "cip-112/sender.id" "acct-1"
+  mustFailTransfer reservedMetaAdmin reservedMetaSender reservedMetaFactory
+    reservedMetaTransfer
+  Some _ <- queryContractId reservedMetaSender reservedMetaHolding
+
+  reservedMetaTwoStepAdmin <- allocateParty "reject-reserved-meta-twostep-admin"
+  reservedMetaTwoStepSender <- allocateParty "reject-reserved-meta-twostep-sender"
+  reservedMetaTwoStepReceiver <- allocateParty "reject-reserved-meta-twostep-receiver"
+  (reservedMetaTwoStepInstrumentId, reservedMetaTwoStepFactory) <-
+    bootstrapRegular reservedMetaTwoStepAdmin False Set.empty
+  reservedMetaTwoStepHolding <-
+    createHolding
+      reservedMetaTwoStepAdmin reservedMetaTwoStepSender reservedMetaTwoStepInstrumentId 10.0
+  mustFailTransfer reservedMetaTwoStepAdmin reservedMetaTwoStepSender reservedMetaTwoStepFactory $
+    (regularTransfer
+      reservedMetaTwoStepSender reservedMetaTwoStepReceiver reservedMetaTwoStepInstrumentId 5.0 now
+      [reservedMetaTwoStepHolding]) with
+      meta = Metadata with
+        values = TextMap.singleton "cip-112/sender.id" "acct-1"
+  Some _ <- queryContractId reservedMetaTwoStepSender reservedMetaTwoStepHolding
+  pure ()
+
+-- | Factory two-step reject unlocks inputs and returns Failed.
+test_transfer_factory_two_step_reject_unlocks_inputs : Script ()
+test_transfer_factory_two_step_reject_unlocks_inputs = script do
+  admin <- allocateParty "twostep-reject-admin"
+  sender <- allocateParty "twostep-reject-sender"
+  receiver <- allocateParty "twostep-reject-receiver"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  holdingCid1 <- createHolding admin sender instrumentId 20.0
+  holdingCid2 <- createHolding admin sender instrumentId 25.0
+  now <- getTime
+  let transfer = regularTransfer sender receiver instrumentId 30.0 now [holdingCid1, holdingCid2]
+  (pending, _) <- exerciseTransfer admin sender factoryCid transfer emptyExtraArgs
+  instructionIfaceCid <- case pending.output of
+    TransferInstructionV2.TransferInstructionResult_Pending cid -> pure cid
+    _ -> abort "expected Pending"
+  [(instructionCid, instruction)] <- query @CircleStablecoinTransferInstruction sender
+  Some (emitterCid, _) <- queryByKey @CircleStablecoinTransferEventEmitter admin instrumentId
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState admin instrumentId
+  emitterDisclosure <- requireDisclosure admin emitterCid
+  stateDisclosure <- requireDisclosure admin stateCid
+  holdingDisclosures <- mapA (requireDisclosure admin) instruction.inputHoldingCids
+  let extraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = Metadata with
+          values = TextMap.singleton "circle-command-id" "reject-id"
+
+  (result, tree) <-
+    submitResultAndTree
+      (actAs receiver <> disclose stateDisclosure <> disclose emitterDisclosure <> discloseMany holdingDisclosures) $
+      exerciseCmd instructionIfaceCid TransferInstructionV2.TransferInstruction_Reject with
+        actors = [receiver]
+        extraArgs
+  result.output === TransferInstructionV2.TransferInstructionResult_Failed
+  result.meta === extraArgs.meta
+  None <- queryContractId sender instructionCid
+  mapA_ (\cid -> do
+    None <- queryContractId sender cid
+    pure ()) instruction.inputHoldingCids
+  [] <- query @CircleStablecoinHolding receiver
+
+  -- Reject unlocks the single locked holding (transfer.amount) into one
+  -- unlocked holding. The pre-split change from Pending time (15 USDC)
+  -- is still on the sender.
+  unlocked <- mapA (\cid -> do
+    Some holding <-
+      queryContractId sender (fromInterfaceContractId @CircleStablecoinHolding cid)
+    holding.account === basicAccount sender
+    holding.instrumentId === instrumentId
+    holding.lock === None
+    pure holding.amount) result.senderChangeCids
+  unlocked === [30.0]
+  senderHoldings <- query @CircleStablecoinHolding sender
+  sort (map (\(_, h) -> h.amount) senderHoldings) === [15.0, 30.0]
+
+  [unlockChange] <- pure (holdingsChangeEvents tree)
+  unlockChange.account === basicAccount sender
+  unlockChange.transferLegSides === []
+  unlockChange.inputHoldingCids ===
+    map (toInterfaceContractId @HoldingV2.Holding) instruction.inputHoldingCids
+  unlockChange.outputHoldingCids === result.senderChangeCids
+  reasonFromMeta unlockChange.extraArgs.meta ===
+    "unlocked after transfer to " <> show receiver <> " was rejected"
+  pure ()
+
+
+-- ----------------------------------------------------------------------------
+-- Native N-way split / merge / reshape choice tests.
+-- ----------------------------------------------------------------------------
+
+-- | Helper: pass a concrete-typed holding cid as its interface cid.
+splitIfaceCid :
+  ContractId CircleStablecoinHolding -> ContractId HoldingV2.Holding
+splitIfaceCid = toInterfaceContractId
+
+-- | The split facet of the transfer factory.
+splitFactory :
+  ContractId CircleStablecoinTransferFactory -> ContractId TokenSplitV1.TokenSplitFactory
+splitFactory = toInterfaceContractId
+
+-- | The split facet's view is readable by any party given a disclosure of the
+-- admin-signed factory, so a caller can confirm the admin before splitting.
+test_split_factory_public_fetch : Script ()
+test_split_factory_public_fetch = script do
+  admin <- allocateParty "split-pubfetch-admin"
+  stranger <- allocateParty "split-pubfetch-stranger"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  factoryDisclosure <- requireDisclosure admin factoryCid
+  factoryView <- submit (actAs stranger <> disclose factoryDisclosure) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_PublicFetch with
+      actors = [stranger]
+  factoryView === TokenSplitV1.TokenSplitFactoryView with
+    admin
+    instrumentId
+    meta = emptyMetadata
+
+-- | Happy path: unlocked holding splits into N same-owner outputs whose
+-- amounts sum to the input; the input is archived and one
+-- `EventLog_HoldingsChange` is emitted with `transferLegSides = []`, which
+-- is how CIP-0112 V2 classifies merge/split events.
+test_transfer_factory_split_happy_path : Script ()
+test_transfer_factory_split_happy_path = script do
+  admin <- allocateParty "split-admin"
+  owner <- allocateParty "split-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  inputCid <- createHolding admin owner instrumentId 100.0
+  (splitResult, tree) <-
+    submitResultAndTree (actAs admin <> actAs owner) $
+      exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+        instrumentId
+        holdingCids = [splitIfaceCid inputCid]
+        amounts     = [10.0, 30.0, 60.0]
+        actors      = [owner]
+        extraArgs   = emptyExtraArgs
+  let outputIfaceCids = splitResult.outputHoldingCids
+  splitResult.meta === emptyMetadata
+  length outputIfaceCids === 3
+  None <- queryContractId owner inputCid
+  outputHoldings <- mapA (\cid -> do
+    Some h <- queryContractId owner
+      (fromInterfaceContractId @CircleStablecoinHolding cid)
+    pure h) outputIfaceCids
+  map (.amount) outputHoldings === [10.0, 30.0, 60.0]
+  all (\h -> h.account == basicAccount owner) outputHoldings === True
+  all (\h -> isNone h.lock) outputHoldings === True
+  all (\h -> h.instrumentId == instrumentId) outputHoldings === True
+  [splitEvent] <- pure (holdingsChangeEvents tree)
+  assertMovementObservers splitEvent
+  splitEvent.account === basicAccount owner
+  splitEvent.transferLegSides === []
+  splitEvent.inputHoldingCids === [splitIfaceCid inputCid]
+  Set.fromList splitEvent.outputHoldingCids === Set.fromList outputIfaceCids
+
+-- | Callers can attach a `circle-command-id` via `extraArgs`; the emitted
+-- event carries that correlation.
+test_transfer_factory_split_forwards_extra_args : Script ()
+test_transfer_factory_split_forwards_extra_args = script do
+  admin <- allocateParty "split-extraargs-admin"
+  owner <- allocateParty "split-extraargs-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  inputCid <- createHolding admin owner instrumentId 50.0
+  let cmdExtraArgs = commandExtraArgs "split-command-id"
+  (splitResult, tree) <-
+    submitResultAndTree (actAs admin <> actAs owner) $
+      exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+        instrumentId
+        holdingCids = [splitIfaceCid inputCid]
+        amounts     = [20.0, 30.0]
+        actors      = [owner]
+        extraArgs   = cmdExtraArgs
+  [splitEvent] <- pure (holdingsChangeEvents tree)
+  TextMap.lookup "circle-command-id" splitEvent.extraArgs.meta.values
+    === Some "split-command-id"
+  -- The result carries implementation-produced metadata, not the caller's.
+  splitResult.meta === emptyMetadata
+  -- Outputs come back in the order the amounts were requested.
+  outputAmounts <- mapA (\cid -> do
+    Some h <- queryContractId owner
+      (fromInterfaceContractId @CircleStablecoinHolding cid)
+    pure h.amount) splitResult.outputHoldingCids
+  outputAmounts === [20.0, 30.0]
+
+-- | Merge: N inputs into 1 output. Asserts the event too.
+test_transfer_factory_split_merge : Script ()
+test_transfer_factory_split_merge = script do
+  admin <- allocateParty "split-merge-admin"
+  owner <- allocateParty "split-merge-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  cid1 <- createHolding admin owner instrumentId 15.0
+  cid2 <- createHolding admin owner instrumentId 25.0
+  cid3 <- createHolding admin owner instrumentId 10.0
+  (splitResult, tree) <-
+    submitResultAndTree (actAs admin <> actAs owner) $
+      exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+        instrumentId
+        holdingCids = map splitIfaceCid [cid1, cid2, cid3]
+        amounts     = [50.0]
+        actors      = [owner]
+        extraArgs   = emptyExtraArgs
+  let outputIfaceCids = splitResult.outputHoldingCids
+  [mergedIfaceCid] <- pure outputIfaceCids
+  let mergedCid = fromInterfaceContractId @CircleStablecoinHolding mergedIfaceCid
+  Some merged <- queryContractId owner mergedCid
+  merged.amount === 50.0
+  merged.account === basicAccount owner
+  mapA_ (\cid -> do
+    None <- queryContractId owner cid
+    pure ()) [cid1, cid2, cid3]
+  [mergeEvent] <- pure (holdingsChangeEvents tree)
+  Set.fromList mergeEvent.inputHoldingCids
+    === Set.fromList (map splitIfaceCid [cid1, cid2, cid3])
+  mergeEvent.outputHoldingCids === outputIfaceCids
+  mergeEvent.transferLegSides === []
+
+-- | General N → M reshape totalling the same as the inputs.
+test_transfer_factory_split_multi_input : Script ()
+test_transfer_factory_split_multi_input = script do
+  admin <- allocateParty "split-multi-admin"
+  owner <- allocateParty "split-multi-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  cid1 <- createHolding admin owner instrumentId 20.0
+  cid2 <- createHolding admin owner instrumentId 30.0
+  cid3 <- createHolding admin owner instrumentId 50.0
+  splitResult <- submit (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = map splitIfaceCid [cid1, cid2, cid3]
+      amounts     = [40.0, 60.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+  let outputIfaceCids = splitResult.outputHoldingCids
+  length outputIfaceCids === 2
+  mapA_ (\cid -> do
+    None <- queryContractId owner cid
+    pure ()) [cid1, cid2, cid3]
+  outputHoldings <- mapA (\cid -> do
+    Some h <- queryContractId owner
+      (fromInterfaceContractId @CircleStablecoinHolding cid)
+    pure h) outputIfaceCids
+  map (.amount) outputHoldings === [40.0, 60.0]
+
+-- | Rejections: empty amounts, non-positive amount, undersum, oversum.
+test_transfer_factory_split_rejects_invalid_amounts : Script ()
+test_transfer_factory_split_rejects_invalid_amounts = script do
+  admin <- allocateParty "split-invalid-admin"
+  owner <- allocateParty "split-invalid-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  inputCid <- createHolding admin owner instrumentId 50.0
+  let split amts = exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+        instrumentId
+        holdingCids = [splitIfaceCid inputCid]
+        amounts     = amts
+        actors      = [owner]
+        extraArgs   = emptyExtraArgs
+  submitMustFail (actAs admin <> actAs owner) $ split []
+  submitMustFail (actAs admin <> actAs owner) $ split [50.0, 0.0]
+  submitMustFail (actAs admin <> actAs owner) $ split [30.0, -10.0, 30.0]
+  submitMustFail (actAs admin <> actAs owner) $ split [10.0, 20.0]   -- undersum
+  submitMustFail (actAs admin <> actAs owner) $ split [30.0, 30.0]   -- oversum
+  Some _ <- queryContractId owner inputCid   -- input still intact
+  pure ()
+
+-- | Rejects when any input holding is locked, including in a mixed
+-- locked+unlocked input list.
+test_transfer_factory_split_rejects_locked_input : Script ()
+test_transfer_factory_split_rejects_locked_input = script do
+  admin <- allocateParty "split-locked-admin"
+  owner <- allocateParty "split-locked-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  now <- getTime
+  unlockedCid <- createHolding admin owner instrumentId 20.0
+  let lock = Some HoldingV2.Lock with
+        holders = [owner]
+        expiresAt = Some (addRelTime now (seconds 60))
+        expiresAfter = None
+        context = Some "split-test-lock"
+  lockedCid <- createHoldingWith admin owner 30.0 instrumentId lock
+  -- Sole locked input rejected.
+  submitMustFail (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = [splitIfaceCid lockedCid]
+      amounts     = [10.0, 20.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+  -- Mixed unlocked + locked also rejected — the locked one taints the batch.
+  submitMustFail (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = map splitIfaceCid [unlockedCid, lockedCid]
+      amounts     = [20.0, 30.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+
+-- | Rejects when the paused flag is set.
+test_transfer_factory_split_rejects_when_paused : Script ()
+test_transfer_factory_split_rejects_when_paused = script do
+  admin <- allocateParty "split-paused-admin"
+  owner <- allocateParty "split-paused-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin True Set.empty
+  inputCid <- createHolding admin owner instrumentId 40.0
+  submitMustFail (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = [splitIfaceCid inputCid]
+      amounts     = [20.0, 20.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+
+-- | Rejects when the owner is blocklisted.
+test_transfer_factory_split_rejects_blocklisted_owner : Script ()
+test_transfer_factory_split_rejects_blocklisted_owner = script do
+  admin <- allocateParty "split-blocked-admin"
+  owner <- allocateParty "split-blocked-owner"
+  (instrumentId, factoryCid) <-
+    bootstrapRegular admin False (Set.singleton owner)
+  inputCid <- createHolding admin owner instrumentId 40.0
+  submitMustFail (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = [splitIfaceCid inputCid]
+      amounts     = [20.0, 20.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+
+-- | Rejects an actors set that isn't set-equal to `[owner]` — no extras.
+test_transfer_factory_split_rejects_extra_actors : Script ()
+test_transfer_factory_split_rejects_extra_actors = script do
+  admin <- allocateParty "split-extras-admin"
+  owner <- allocateParty "split-extras-owner"
+  stranger <- allocateParty "split-extras-stranger"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  inputCid <- createHolding admin owner instrumentId 40.0
+  submitMustFail (actAs admin <> actAs stranger) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = [splitIfaceCid inputCid]
+      amounts     = [20.0, 20.0]
+      actors      = [stranger]
+      extraArgs   = emptyExtraArgs
+  submitMustFail (actAs admin <> actAs owner <> actAs stranger) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = [splitIfaceCid inputCid]
+      amounts     = [20.0, 20.0]
+      actors      = [owner, stranger]
+      extraArgs   = emptyExtraArgs
+
+-- | Rejects a holding from a different instrument.
+test_transfer_factory_split_rejects_wrong_instrument : Script ()
+test_transfer_factory_split_rejects_wrong_instrument = script do
+  admin <- allocateParty "split-wrong-inst-admin"
+  owner <- allocateParty "split-wrong-inst-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  let foreignInstrumentId = HoldingV2.InstrumentId with admin; id = "EURC"
+  foreignCid <- createHoldingWith admin owner 40.0 foreignInstrumentId None
+  submitMustFail (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = [splitIfaceCid foreignCid]
+      amounts     = [20.0, 20.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+
+-- | Rejects an `instrumentId` argument that does not match the factory's own
+-- instrument, even when every input holding is well-formed for that argument.
+-- This is the binding that makes a factory from an untrusted source safe to
+-- exercise: the owner's signed command names the registry it intends.
+test_transfer_factory_split_rejects_wrong_instrument_argument : Script ()
+test_transfer_factory_split_rejects_wrong_instrument_argument = script do
+  admin <- allocateParty "split-wrong-inst-arg-admin"
+  owner <- allocateParty "split-wrong-inst-arg-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  inputCid <- createHolding admin owner instrumentId 40.0
+  let foreignInstrumentId = HoldingV2.InstrumentId with admin; id = "EURC"
+  submitMustFailWithMessage "split instrument does not match factory"
+    (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId = foreignInstrumentId
+      holdingCids = [splitIfaceCid inputCid]
+      amounts     = [20.0, 20.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+  Some _ <- queryContractId owner inputCid
+  pure ()
+
+-- | An owner with no read access to the admin-signed contracts can split using
+-- its own authority alone, given explicit disclosures. Pins the disclosure set
+-- an integrator has to be served: factory, state, blocklist, and movement
+-- emitter. Holdings need none — the owner co-signs them.
+test_transfer_factory_split_owner_only_with_disclosures : Script ()
+test_transfer_factory_split_owner_only_with_disclosures = script do
+  admin <- allocateParty "split-disclosed-admin"
+  owner <- allocateParty "split-disclosed-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  inputCid <- createHolding admin owner instrumentId 60.0
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState admin instrumentId
+  Some (blocklistCid, _) <- queryByKey @CircleStablecoinBlocklist admin instrumentId
+  Some (emitterCid, _) <-
+    queryByKey @CircleStablecoinTransferEventEmitter admin instrumentId
+  factoryDisclosure <- requireDisclosure admin factoryCid
+  stateDisclosure <- requireDisclosure admin stateCid
+  blocklistDisclosure <- requireDisclosure admin blocklistCid
+  emitterDisclosure <- requireDisclosure admin emitterCid
+  let split = exerciseCmd (splitFactory factoryCid)
+        TokenSplitV1.TokenSplitFactory_Split with
+          instrumentId
+          holdingCids = [splitIfaceCid inputCid]
+          amounts     = [25.0, 35.0]
+          actors      = [owner]
+          extraArgs   = emptyExtraArgs
+      ownerOnly = actAs owner
+        <> disclose factoryDisclosure
+        <> disclose stateDisclosure
+        <> disclose blocklistDisclosure
+        <> disclose emitterDisclosure
+  -- Owner authority alone cannot reach any of the admin-signed contracts.
+  submitMustFail (actAs owner) split
+  -- Every one of the four is load-bearing: dropping any single disclosure
+  -- fails, so this is the minimal set, not merely a sufficient one.
+  mapA_ (\kept -> submitMustFail (actAs owner <> foldMap disclose kept) split)
+    [ [stateDisclosure, blocklistDisclosure, emitterDisclosure]
+    , [factoryDisclosure, blocklistDisclosure, emitterDisclosure]
+    , [factoryDisclosure, stateDisclosure, emitterDisclosure]
+    , [factoryDisclosure, stateDisclosure, blocklistDisclosure]
+    ]
+  splitResult <- submit ownerOnly split
+  None <- queryContractId owner inputCid
+  outputAmounts <- mapA (\cid -> do
+    Some h <- queryContractId owner
+      (fromInterfaceContractId @CircleStablecoinHolding cid)
+    pure h.amount) splitResult.outputHoldingCids
+  outputAmounts === [25.0, 35.0]
+
+-- | Empty input list and duplicate inputs are rejected.
+test_transfer_factory_split_rejects_bad_inputs : Script ()
+test_transfer_factory_split_rejects_bad_inputs = script do
+  admin <- allocateParty "split-bad-inputs-admin"
+  owner <- allocateParty "split-bad-inputs-owner"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  cid <- createHolding admin owner instrumentId 40.0
+  submitMustFail (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = []
+      amounts     = [40.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+  submitMustFail (actAs admin <> actAs owner) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = [splitIfaceCid cid, splitIfaceCid cid]
+      amounts     = [40.0, 40.0]
+      actors      = [owner]
+      extraArgs   = emptyExtraArgs
+  Some _ <- queryContractId owner cid
+  pure ()
+
+-- | Inputs must share the same account — inputs from different owners rejected.
+test_transfer_factory_split_rejects_mixed_owners : Script ()
+test_transfer_factory_split_rejects_mixed_owners = script do
+  admin <- allocateParty "split-mixed-owners-admin"
+  ownerA <- allocateParty "split-mixed-owners-a"
+  ownerB <- allocateParty "split-mixed-owners-b"
+  (instrumentId, factoryCid) <- bootstrapRegular admin False Set.empty
+  cidA <- createHolding admin ownerA instrumentId 20.0
+  cidB <- createHolding admin ownerB instrumentId 30.0
+  submitMustFail (actAs admin <> actAs ownerA <> actAs ownerB) $
+    exerciseCmd (splitFactory factoryCid) TokenSplitV1.TokenSplitFactory_Split with
+      instrumentId
+      holdingCids = map splitIfaceCid [cidA, cidB]
+      amounts     = [50.0]
+      actors      = [ownerA]
+      extraArgs   = emptyExtraArgs

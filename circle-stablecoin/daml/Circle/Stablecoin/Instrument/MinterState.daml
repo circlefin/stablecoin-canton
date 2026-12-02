@@ -1,0 +1,132 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Per-minter stablecoin allowance state and validated pure transitions.
+module Circle.Stablecoin.Instrument.MinterState where
+
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+
+-- | Validate addition of a strictly positive allowance delta.
+validateIncrementAllowance : Decimal -> Decimal -> Either Text Decimal
+validateIncrementAllowance current delta
+  | delta > 0.0 = Right (current + delta)
+  | otherwise = Left "Allowance increment must be positive"
+
+-- | Validate subtraction of a positive delta without allowing an overdraft.
+validateDecrementAllowance : Decimal -> Decimal -> Either Text Decimal
+validateDecrementAllowance current delta
+  | delta <= 0.0 = Left "Allowance decrement must be positive"
+  | current < delta = Left "Insufficient minter allowance"
+  | otherwise = Right (current - delta)
+
+-- | Validate and retain a nonnegative configured allowance.
+validateConfigureAllowance : Decimal -> Either Text Decimal
+validateConfigureAllowance newAllowance
+  | newAllowance >= 0.0 = Right newAllowance
+  | otherwise = Left "Minter allowance cannot be negative"
+
+-- | Add an allowance delta, aborting on validation failure.
+incrementAllowance : Decimal -> Decimal -> Decimal
+incrementAllowance current delta =
+  either error identity (validateIncrementAllowance current delta)
+
+-- | Subtract an allowance delta, aborting on validation failure.
+decrementAllowance : Decimal -> Decimal -> Decimal
+decrementAllowance current delta =
+  either error identity (validateDecrementAllowance current delta)
+
+-- | Configure allowance, aborting on validation failure.
+configureAllowance : Decimal -> Decimal
+configureAllowance newAllowance =
+  either error identity (validateConfigureAllowance newAllowance)
+
+-- | Result of any choice that replaces the keyed minter state.
+data MinterState_UpdateResult = MinterState_UpdateResult with
+    minterStateCid : ContractId CircleStablecoinMinterState
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `MinterState_GetAllowance`.
+data MinterState_GetAllowanceResult = MinterState_GetAllowanceResult with
+    allowance : Decimal
+  deriving (Eq, Show, Serializable)
+
+-- | Allowance state for an enabled minter.
+--
+-- The intent appliers create and archive this contract in the same
+-- transaction that updates `CircleStablecoinState.enabledMinters`. Nothing on
+-- the ledger enforces that pairing: the admin signs this contract alone and
+-- can create or archive it directly. The appliers and the mint and burn paths
+-- therefore take the set as authoritative. Where that means resolving the key
+-- positively — mint, burn, and every applier for a minter the set reports
+-- enabled — a disagreement aborts. Two paths cannot abort: ConfigureMinter
+-- for a minter that is not enabled refuses only a contract the submitter
+-- discloses, and RemoveMinter for a minter that is not enabled leaves any
+-- existing contract alive.
+--
+-- Consuming mutations replace the keyed state, serializing updates for this
+-- minter without contending on the global issuer state. `applyRemoveMinter`
+-- archives the contract through the built-in `Archive`; the read choice is
+-- nonconsuming and leaves the allowance unchanged.
+template CircleStablecoinMinterState
+  with
+    instrumentId : HoldingV2.InstrumentId
+    minter : Party
+    allowance : Decimal
+  where
+    signatory instrumentId.admin
+    observer minter
+
+    key (instrumentId, minter) : (HoldingV2.InstrumentId, Party)
+    maintainer key._1.admin
+
+    ensure allowance >= 0.0
+
+    -- | Increase this minter's allowance by a strictly positive delta.
+    choice MinterState_IncrementAllowance : MinterState_UpdateResult
+      with
+        delta : Decimal
+      controller instrumentId.admin
+      do
+        minterStateCid <- create this with
+          allowance = incrementAllowance allowance delta
+        pure MinterState_UpdateResult with minterStateCid
+
+    -- | Decrease allowance without permitting an overdraft.
+    choice MinterState_DecrementAllowance : MinterState_UpdateResult
+      with
+        delta : Decimal
+      controller instrumentId.admin
+      do
+        minterStateCid <- create this with
+          allowance = decrementAllowance allowance delta
+        pure MinterState_UpdateResult with minterStateCid
+
+    -- | Replace the allowance with an explicitly configured nonnegative value.
+    choice MinterState_ConfigureAllowance : MinterState_UpdateResult
+      with
+        newAllowance : Decimal
+      controller instrumentId.admin
+      do
+        minterStateCid <- create this with
+          allowance = configureAllowance newAllowance
+        pure MinterState_UpdateResult with minterStateCid
+
+    -- | Read the current allowance without consuming or replacing state.
+    nonconsuming choice MinterState_GetAllowance : MinterState_GetAllowanceResult
+      with
+        actor : Party
+      controller actor
+      do pure MinterState_GetAllowanceResult with allowance

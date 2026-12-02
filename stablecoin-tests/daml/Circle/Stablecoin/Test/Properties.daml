@@ -1,0 +1,157 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Bounded property tests for allowance and supply transitions.
+module Circle.Stablecoin.Test.Properties where
+
+import Daml.Script
+import DamlProps.Gen
+import DamlProps.Property
+import DamlProps.Runner
+
+import Circle.Stablecoin.Instrument.MinterState
+import Circle.Stablecoin.Instrument.TotalSupply
+
+data CounterAction
+  = Increment Decimal
+  | Decrement Decimal
+  | Configure Decimal
+  deriving (Eq, Show)
+
+propertyConfig : Text -> RunnerConfig
+propertyConfig name = (defaultRunnerConfig name) with
+  numTests = 1000
+  maxSequenceLength = 50
+  startSeed = 6274
+
+genPositiveAmount : Gen Decimal
+genPositiveAmount = genDecimal 0.0000000001 10000000.0
+
+genNonnegativeAmount : Gen Decimal
+genNonnegativeAmount = genDecimal 0.0 10000000.0
+
+genNonpositiveAmount : Gen Decimal
+genNonpositiveAmount = genDecimal (-10000000.0) 0.0
+
+genNegativeAmount : Gen Decimal
+genNegativeAmount = genDecimal (-10000000.0) (-0.0000000001)
+
+genAllowanceAction : Gen CounterAction
+genAllowanceAction = genOneOf
+  [ genMap Increment genPositiveAmount
+  , genMap Decrement genPositiveAmount
+  , genMap Configure genNonnegativeAmount
+  ]
+
+genSupplyAction : Gen CounterAction
+genSupplyAction = genOneOf
+  [ genMap Increment genPositiveAmount
+  , genMap Decrement genPositiveAmount
+  ]
+
+executeAllowance : Decimal -> CounterAction -> Either Text Decimal
+executeAllowance current (Increment delta) =
+  validateIncrementAllowance current delta
+executeAllowance current (Decrement delta)
+  | delta > current = Right current
+  | otherwise = validateDecrementAllowance current delta
+executeAllowance _ (Configure value) =
+  validateConfigureAllowance value
+
+executeSupply : Decimal -> CounterAction -> Either Text Decimal
+executeSupply current (Increment delta) =
+  validateIncrementSupply current delta
+executeSupply current (Decrement delta)
+  | delta > current = Right current
+  | otherwise = validateDecrementSupply current delta
+executeSupply current (Configure _) = Right current
+
+checkNonnegative : Decimal -> Either Text ()
+checkNonnegative value
+  | value >= 0.0 = Right ()
+  | otherwise = Left ("Counter became negative: " <> show value)
+
+isRejected : Either Text a -> Bool
+isRejected (Left _) = True
+isRejected (Right _) = False
+
+-- | Random allowance sequences preserve the nonnegative invariant.
+test_allowance_sequences : Script ()
+test_allowance_sequences = script do
+  pure $ assertProp
+    (propertyConfig "minter allowance sequences")
+    genAllowanceAction
+    executeAllowance
+    checkNonnegative
+    0.0
+
+-- | Random supply sequences preserve the nonnegative invariant.
+test_supply_sequences : Script ()
+test_supply_sequences = script do
+  pure $ assertProp
+    (propertyConfig "total supply sequences")
+    genSupplyAction
+    executeSupply
+    checkNonnegative
+    0.0
+
+-- | Positive increments add exactly their delta for both counters.
+test_increment_exactness : Script ()
+test_increment_exactness = script do
+  let inputs = genPair genNonnegativeAmount genPositiveAmount
+  pure $ assertProperty "increment exactness" inputs $ \(current, delta) ->
+    incrementAllowance current delta == current + delta
+      && incrementSupply current delta == current + delta
+
+-- | Valid decrements subtract exactly their delta for both counters.
+test_decrement_exactness : Script ()
+test_decrement_exactness = script do
+  let inputs = genPair genNonnegativeAmount genPositiveAmount
+  pure $ assertProperty "decrement exactness" inputs $ \(current, delta) ->
+    delta > current
+      || (decrementAllowance current delta == current - delta
+        && decrementSupply current delta == current - delta)
+
+-- | Configuration returns every generated nonnegative allowance unchanged.
+test_configure_exactness : Script ()
+test_configure_exactness = script do
+  pure $ assertProperty "configure exactness" genNonnegativeAmount $ \value ->
+    configureAllowance value == value
+
+-- | Zero and negative deltas are rejected by both production validation paths.
+test_nonpositive_deltas_rejected : Script ()
+test_nonpositive_deltas_rejected = script do
+  let inputs = genPair genNonnegativeAmount genNonpositiveAmount
+  pure $ assertProperty "nonpositive deltas rejected" inputs $ \(current, delta) ->
+    isRejected (validateIncrementAllowance current delta)
+      && isRejected (validateDecrementAllowance current delta)
+      && isRejected (validateIncrementSupply current delta)
+      && isRejected (validateDecrementSupply current delta)
+
+-- | Generated overdrafts and underflows are rejected.
+test_decrement_overdrafts_rejected : Script ()
+test_decrement_overdrafts_rejected = script do
+  let inputs = genPair genNonnegativeAmount genPositiveAmount
+  pure $ assertProperty "decrement overdrafts rejected" inputs $ \(current, excess) ->
+    let delta = current + excess
+    in isRejected (validateDecrementAllowance current delta)
+      && isRejected (validateDecrementSupply current delta)
+
+-- | Every generated negative configured allowance is rejected.
+test_negative_allowances_rejected : Script ()
+test_negative_allowances_rejected = script do
+  pure $ assertProperty "negative allowances rejected" genNegativeAmount $ \value ->
+    isRejected (validateConfigureAllowance value)

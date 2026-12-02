@@ -1,0 +1,363 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Shared fixtures and helpers for Allocation test modules
+-- (Allocate, Instruction, Settle, Withdraw, Cancel, SettleBatch).
+module Circle.Stablecoin.Test.Allocation.Common where
+
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Allocation.Factory
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.State hiding (extraArgs)
+import Circle.Stablecoin.Test.Common (
+    bootstrapState,
+    createMonitoredTransferEventEmitter,
+    submitMustFailWithMessage,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.TokenStandard.Utils (basicAccount)
+
+-- | Extra args for CIP-0112 choice exercises.
+extraArgs : ExtraArgs
+extraArgs = ExtraArgs with
+  context = emptyChoiceContext
+  meta = usdcMetadata
+
+custodyAccount : Party -> Party -> HoldingV2.Account
+custodyAccount owner provider = HoldingV2.Account with
+  owner = Some owner
+  provider = Some provider
+  id = "acct-1"
+
+senderLeg : HoldingV2.Account -> Text -> AllocationV2.TransferLegSide
+senderLeg otherside instrumentId = AllocationV2.TransferLegSide with
+  transferLegId = "leg-1"
+  side = AllocationV2.SenderSide
+  otherside
+  amount = 10.0
+  instrumentId
+  meta = emptyMetadata
+
+-- | A `TransferLegSide` with the caller-chosen side, id, and amount.
+customLeg :
+  Text -> AllocationV2.TransferSide -> HoldingV2.Account -> Decimal -> Text
+    -> AllocationV2.TransferLegSide
+customLeg transferLegId side otherside amount instrumentId =
+  AllocationV2.TransferLegSide with
+    transferLegId
+    side
+    otherside
+    amount
+    instrumentId
+    meta = emptyMetadata
+
+-- | USDC settlement used by allocation surface tests.
+usdcSettlement : Party -> AllocationV2.SettlementInfo
+usdcSettlement executor = AllocationV2.SettlementInfo with
+  executors = [executor]
+  id = "settlement-1"
+  cid = None
+  meta = usdcMetadata
+
+-- | USDC sender-side allocation spec used by allocation surface tests.
+-- Deadline is one minute past `now` so the spec always passes
+-- `dispatchAllocate`'s strict `deadline > now` guard. Tests that want a
+-- deadline at or before `now` override `settlementDeadline` explicitly.
+usdcAllocationSpec
+  : HoldingV2.InstrumentId -> Party -> Party -> Time
+    -> AllocationV2.AllocationSpecification
+usdcAllocationSpec instrumentId authorizer otherside now =
+  AllocationV2.AllocationSpecification with
+    admin = instrumentId.admin
+    authorizer = basicAccount authorizer
+    transferLegSides = [senderLeg (basicAccount otherside) instrumentId.id]
+    settlementDeadline = Some (addRelTime now (seconds 60))
+    nextIterationFunding = None
+    committed = False
+    meta = usdcMetadata
+data AllocateFixture = AllocateFixture with
+  admin              : Party
+  authorizer         : Party
+  executor           : Party
+  now                : Time
+  instrumentId       : HoldingV2.InstrumentId
+  stateDisclosure    : Disclosure
+  factoryIfaceCid    : ContractId AllocationInstructionV2.AllocationFactory
+  factoryDisclosure  : Disclosure
+  emitterDisclosure  : Disclosure
+  blocklistDisclosure : Disclosure
+
+-- Shared setup: three parties, current time, state, factory, event emitter, blocklist.
+setupAllocateFixture : Text -> Bool -> Script AllocateFixture
+setupAllocateFixture prefix paused = do
+  admin <- allocateParty (prefix <> "-admin")
+  authorizer <- allocateParty (prefix <> "-authorizer")
+  executor <- allocateParty (prefix <> "-executor")
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  stateCid <- bootstrapState admin instrumentId paused Set.empty
+  Some stateDisclosure <- queryDisclosure admin stateCid
+  factoryCid <- submit admin $
+    createCmd CircleStablecoinAllocationFactory with instrumentId
+  Some factoryDisclosure <- queryDisclosure admin factoryCid
+  (emitterCid, _) <- createMonitoredTransferEventEmitter admin instrumentId
+  Some emitterDisclosure <- queryDisclosure admin emitterCid
+  Some (blocklistCid, _) <- queryByKey @CircleStablecoinBlocklist admin instrumentId
+  Some blocklistDisclosure <- queryDisclosure admin blocklistCid
+  let factoryIfaceCid =
+        toInterfaceContractId @AllocationInstructionV2.AllocationFactory factoryCid
+  pure AllocateFixture with
+    admin; authorizer; executor; now; instrumentId
+    stateDisclosure; factoryIfaceCid; factoryDisclosure; emitterDisclosure
+    blocklistDisclosure
+
+-- Unlocked funding holding for the authorizer at the given amount.
+createFunding : AllocateFixture -> Decimal -> Script (ContractId CircleStablecoinHolding)
+createFunding f amount =
+  submit (actAs f.admin <> actAs f.authorizer) $
+    createCmd CircleStablecoinHolding with
+      instrumentId = f.instrumentId
+      account = basicAccount f.authorizer
+      amount
+      lock = None
+
+-- Default allocation spec: authorizer sends 10 USDC to executor.
+defaultSpec : AllocateFixture -> AllocationV2.AllocationSpecification
+defaultSpec f = usdcAllocationSpec f.instrumentId f.authorizer f.executor f.now
+
+-- Submit Allocate with default authorizer/actors/time/extraArgs.
+submitAllocate :
+  AllocateFixture ->
+  AllocationV2.AllocationSpecification ->
+  [ContractId CircleStablecoinHolding] ->
+  Script AllocationInstructionV2.AllocationInstructionResult
+submitAllocate f spec inputs = do
+  (result, _) <- submitAllocateTree f spec inputs
+  pure result
+
+-- Submit Allocate with default authorizer/actors/time/extraArgs, returning
+-- both the result and the transaction tree for event-log assertions.
+submitAllocateTree :
+  AllocateFixture ->
+  AllocationV2.AllocationSpecification ->
+  [ContractId CircleStablecoinHolding] ->
+  Script
+    (AllocationInstructionV2.AllocationInstructionResult, TransactionTree)
+submitAllocateTree f spec inputs =
+  submitResultAndTree
+    (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = spec
+      requestedAt = f.now
+      inputHoldingCids = map toInterfaceContractId inputs
+      extraArgs
+      actors = [f.authorizer]
+
+-- submitMustFail variant with default authorizer/actors/time/extraArgs.
+submitAllocateMustFail :
+  AllocateFixture ->
+  AllocationV2.AllocationSpecification ->
+  [ContractId CircleStablecoinHolding] ->
+  Script ()
+submitAllocateMustFail f spec inputs =
+  submitMustFail (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = spec
+      requestedAt = f.now
+      inputHoldingCids = map toInterfaceContractId inputs
+      extraArgs
+      actors = [f.authorizer]
+
+-- submitAllocateMustFail with an assertion on the abort message.
+submitAllocateMustFailWithMessage :
+  Text ->
+  AllocateFixture ->
+  AllocationV2.AllocationSpecification ->
+  [ContractId CircleStablecoinHolding] ->
+  Script ()
+submitAllocateMustFailWithMessage needle f spec inputs =
+  submitMustFailWithMessage needle
+    (actAs f.authorizer <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = spec
+      requestedAt = f.now
+      inputHoldingCids = map toInterfaceContractId inputs
+      extraArgs
+      actors = [f.authorizer]
+
+-- submitMustFail variant with one extra actAs party beyond the authorizer.
+submitAllocateMustFailAs :
+  AllocateFixture ->
+  Party ->
+  AllocationV2.AllocationSpecification ->
+  [ContractId CircleStablecoinHolding] ->
+  Script ()
+submitAllocateMustFailAs f extra spec inputs =
+  submitMustFail (actAs f.authorizer <> actAs extra <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid AllocationInstructionV2.AllocationFactory_Allocate with
+      settlement = usdcSettlement f.executor
+      allocation = spec
+      requestedAt = f.now
+      inputHoldingCids = map toInterfaceContractId inputs
+      extraArgs
+      actors = [f.authorizer]
+
+-- Extract the completed allocation CID from a result.
+expectCompleted :
+  AllocationInstructionV2.AllocationInstructionResult ->
+  Script (ContractId AllocationV2.Allocation)
+expectCompleted result = case result.output of
+  AllocationInstructionV2.AllocationInstructionResult_Completed cid -> pure cid
+  _ -> abort "expected Completed output"
+
+settleSpec : AllocateFixture -> AllocationV2.AllocationSpecification
+settleSpec f = (defaultSpec f) with
+  settlementDeadline = Some (addRelTime f.now (seconds 60))
+
+-- Allocate + return the settled allocation's interface CID.
+setupSettleAllocation :
+  AllocateFixture ->
+  AllocationV2.AllocationSpecification ->
+  Script (ContractId AllocationV2.Allocation)
+setupSettleAllocation f spec = do
+  fundingCid <- createFunding f 10.0
+  result <- submitAllocate f spec [fundingCid]
+  expectCompleted result
+
+-- ----------------------------------------------------------------------------
+-- Withdraw fixtures.
+-- ----------------------------------------------------------------------------
+
+-- Spec whose deadline sits comfortably in the future.
+futureDeadlineSpec : AllocateFixture -> AllocationV2.AllocationSpecification
+futureDeadlineSpec f = (defaultSpec f) with
+  settlementDeadline = Some (addRelTime f.now (seconds 60))
+
+-- Allocate 10 USDC of backing and return the resulting allocation CID.
+setupWithdrawAllocation :
+  AllocateFixture ->
+  AllocationV2.AllocationSpecification ->
+  Script (ContractId AllocationV2.Allocation)
+setupWithdrawAllocation f spec = do
+  fundingCid <- createFunding f 10.0
+  result <- submitAllocate f spec [fundingCid]
+  expectCompleted result
+
+-- ----------------------------------------------------------------------------
+-- Cancel fixtures.
+-- ----------------------------------------------------------------------------
+
+-- Spec whose deadline sits in the future; used to demonstrate that Cancel has
+-- no time gate.
+cancelSpec : AllocateFixture -> AllocationV2.AllocationSpecification
+cancelSpec f = (defaultSpec f) with
+  settlementDeadline = Some (addRelTime f.now (seconds 60))
+
+setupCancelAllocation :
+  AllocateFixture ->
+  AllocationV2.AllocationSpecification ->
+  Script (ContractId AllocationV2.Allocation)
+setupCancelAllocation f spec = do
+  fundingCid <- createFunding f 10.0
+  result <- submitAllocate f spec [fundingCid]
+  expectCompleted result
+
+-- Submit Allocation_Settle with default actors = [admin, executor] and empty
+-- extras, so tests only need to override what they exercise.
+submitSettle :
+  AllocateFixture ->
+  ContractId AllocationV2.Allocation ->
+  Script AllocationV2.AllocationResult
+submitSettle f allocationIfaceCid =
+  submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Settle with
+      actors = [f.admin, f.executor]
+      extraTransferLegSides = []
+      nextIterationFunding = None
+      extraArgs
+
+-- Submit Allocation_Withdraw with actors = [authorizer].
+submitWithdraw :
+  AllocateFixture ->
+  ContractId AllocationV2.Allocation ->
+  Script AllocationV2.AllocationResult
+submitWithdraw f allocationIfaceCid =
+  submit (actAs f.authorizer <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Withdraw with
+      actors = [f.authorizer]
+      extraArgs
+
+-- Direct exercise of Cancel needs backing-holding visibility, which the
+-- executor alone does not have. In production, Cancel would be invoked via
+-- a SettlementFactory path where admin authority propagates through the
+-- signatory chain. For direct-exercise tests we simulate that by also
+-- acting as admin.
+submitCancel :
+  AllocateFixture ->
+  ContractId AllocationV2.Allocation ->
+  Script AllocationV2.AllocationResult
+submitCancel f allocationIfaceCid =
+  submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.executor]
+      extraArgs
+
+-- Swap the current CircleStablecoinState + CircleStablecoinBlocklist for
+-- ones matching the given blocklist entries and pause flag. Returns
+-- disclosure to the fresh state (Blocklist has its own key-based lookup so
+-- callers don't need its disclosure).
+replaceState :
+  AllocateFixture -> Set.Set Party -> Bool -> Script Disclosure
+replaceState f blocklist paused = do
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState f.admin f.instrumentId
+  submit f.admin $ archiveCmd stateCid
+  freshCid <- submit f.admin $ createCmd CircleStablecoinState with
+    instrumentId = f.instrumentId
+    owner = f.admin
+    masterMinter = f.admin
+    blocklister = f.admin
+    unblocklister = f.admin
+    pauser = f.admin
+    metadataUpdater = f.admin
+    enabledMinters = Set.empty
+    minterControllers = Map.empty
+    paused
+    metadata = usdcMetadata
+    authorizedSignerKeys = Map.empty
+    authorizedSignerNonces = Map.empty
+    allowedRelayers = Set.empty
+    pendingOwnerTransfer = None
+  Some (blocklistCid, _) <-
+    queryByKey @CircleStablecoinBlocklist f.admin f.instrumentId
+  submit f.admin $ archiveCmd blocklistCid
+  _ <- submit f.admin $ createCmd CircleStablecoinBlocklist with
+    instrumentId = f.instrumentId
+    entries = blocklist
+  Some d <- queryDisclosure f.admin freshCid
+  pure d

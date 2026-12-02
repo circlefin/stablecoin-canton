@@ -1,0 +1,182 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Regression coverage for the choice-level `_ExtraObservers` methods.
+-- Calls the generated interface methods directly on a concrete template
+-- value and asserts the resulting party list, matching Splice's
+-- `TestTransferInstructionV2` pattern.
+module Circle.Stablecoin.Test.ExtraObservers where
+
+import DA.Assert ((===))
+import DA.List (sort)
+import DA.Set qualified as Set
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Allocation
+import Circle.Stablecoin.Allocation.Factory
+  ( CircleStablecoinAllocationFactory(..)
+  , CircleStablecoinSettlementFactory(..)
+  )
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Test.Allocation.Common
+  ( customLeg
+  , defaultSpec
+  , setupAllocateFixture
+  , setupSettleAllocation
+  , settleSpec
+  , usdcSettlement
+  )
+import Circle.Stablecoin.Test.Common (
+    emptyExtraArgs,
+    usdcInstrumentId,
+    usdcMetadata,
+  )
+import Circle.Stablecoin.Transfer.Instruction
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (basicAccount)
+
+-- | `Allocation`'s three choice observers each return `settlement.executors`.
+test_extra_observers_allocation : Script ()
+test_extra_observers_allocation = script do
+  f <- setupAllocateFixture "extra-observers-allocation" False
+  ifaceCid <- setupSettleAllocation f (settleSpec f)
+  Some tmpl <- queryContractId @CircleStablecoinAllocation f.admin
+    (fromInterfaceContractId ifaceCid)
+  let iface = toInterface @AllocationV2.Allocation tmpl
+  let settleArg = AllocationV2.Allocation_Settle with
+        actors = []
+        extraTransferLegSides = []
+        nextIterationFunding = None
+        extraArgs = emptyExtraArgs
+  let cancelArg = AllocationV2.Allocation_Cancel with
+        actors = []
+        extraArgs = emptyExtraArgs
+  let withdrawArg = AllocationV2.Allocation_Withdraw with
+        actors = []
+        extraArgs = emptyExtraArgs
+  sort (AllocationV2.allocation_settleExtraObservers iface settleArg)
+    === sort [f.executor]
+  sort (AllocationV2.allocation_cancelExtraObservers iface cancelArg)
+    === sort [f.executor]
+  sort (AllocationV2.allocation_withdrawExtraObservers iface withdrawArg)
+    === sort [f.executor]
+
+-- | `TransferInstruction`'s three choice observers each return `observer
+-- this`, which is the receiver's account owner.
+test_extra_observers_transfer_instruction : Script ()
+test_extra_observers_transfer_instruction = script do
+  admin <- allocateParty "extra-observers-ti-admin"
+  sender <- allocateParty "extra-observers-ti-sender"
+  receiver <- allocateParty "extra-observers-ti-receiver"
+  now <- getTime
+  let instrumentId = usdcInstrumentId admin
+  holdingCid <- submit (actAs admin <> actAs sender) $
+    createCmd CircleStablecoinHolding with
+      instrumentId
+      account = basicAccount sender
+      amount = 10.0
+      lock = Some HoldingV2.Lock with
+        holders = [sender]
+        expiresAt = Some (addRelTime now (seconds 60))
+        expiresAfter = None
+        context = Some "extra-observers-ti"
+  let transfer = TransferInstructionV2.Transfer with
+        sender = basicAccount sender
+        receiver = basicAccount receiver
+        amount = 10.0
+        instrumentId
+        requestedAt = now
+        executeBefore = addRelTime now (seconds 60)
+        inputHoldingCids = [toInterfaceContractId holdingCid]
+        meta = usdcMetadata
+  cid <- submit (actAs admin <> actAs sender) $
+    createCmd CircleStablecoinTransferInstruction with
+      instrumentId
+      transfer
+      inputHoldingCids = [holdingCid]
+      meta = usdcMetadata
+  Some tmpl <- queryContractId admin cid
+  let iface = toInterface @TransferInstructionV2.TransferInstruction tmpl
+  let acceptArg = TransferInstructionV2.TransferInstruction_Accept with
+        actors = []
+        extraArgs = emptyExtraArgs
+  let rejectArg = TransferInstructionV2.TransferInstruction_Reject with
+        actors = []
+        extraArgs = emptyExtraArgs
+  let withdrawArg = TransferInstructionV2.TransferInstruction_Withdraw with
+        actors = []
+        extraArgs = emptyExtraArgs
+  Set.fromList
+    (TransferInstructionV2.transferInstruction_acceptExtraObservers iface acceptArg)
+    === Set.singleton receiver
+  Set.fromList
+    (TransferInstructionV2.transferInstruction_rejectExtraObservers iface rejectArg)
+    === Set.singleton receiver
+  Set.fromList
+    (TransferInstructionV2.transferInstruction_withdrawExtraObservers iface withdrawArg)
+    === Set.singleton receiver
+
+-- | Regression pin: `AllocationFactory_Allocate` adds no choice observers.
+-- The executors already observe the created allocation, so putting them on
+-- the exercise node would only widen them to its whole consequence subtree,
+-- including `requireValidInputs`' fetches of the authorizer's holdings.
+test_extra_observers_allocation_factory_is_empty : Script ()
+test_extra_observers_allocation_factory_is_empty = script do
+  f <- setupAllocateFixture "extra-observers-allocation-factory" False
+  -- Distinct from `f.executor` so the assertions below can tell "the
+  -- executors were added" apart from "the leg counterparty was added".
+  counterparty <- allocateParty "extra-observers-allocation-factory-counterparty"
+  let factory = CircleStablecoinAllocationFactory with instrumentId = f.instrumentId
+  let iface = toInterface @AllocationInstructionV2.AllocationFactory factory
+  let allocateArg spec = AllocationInstructionV2.AllocationFactory_Allocate with
+        settlement = usdcSettlement f.executor
+        allocation = spec
+        requestedAt = f.now
+        inputHoldingCids = []
+        extraArgs = emptyExtraArgs
+        actors = [f.authorizer]
+      observersFor arg =
+        AllocationInstructionV2.allocationFactory_allocateExtraObservers iface arg
+
+  -- Sender-side leg: funding required.
+  observersFor (allocateArg (defaultSpec f)) === []
+
+  -- Receiver-side leg only: net credit is non-negative, so Splice's
+  -- private-asset default would add the executors on this spec.
+  let receiveOnlySpec = (defaultSpec f) with
+        transferLegSides =
+          [ customLeg "leg-in" AllocationV2.ReceiverSide
+              (basicAccount counterparty) 10.0 f.instrumentId.id
+          ]
+  observersFor (allocateArg receiveOnlySpec) === []
+
+-- | Regression pin: `SettlementFactory_SettleBatch` has no extra observers.
+test_extra_observers_settlement_factory_is_empty : Script ()
+test_extra_observers_settlement_factory_is_empty = script do
+  f <- setupAllocateFixture "extra-observers-settlement-factory" False
+  let factory = CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  let iface = toInterface @AllocationV2.SettlementFactory factory
+  let settleBatchArg = AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = []
+        allocations = []
+        actors = [f.executor]
+        extraArgs = emptyExtraArgs
+  AllocationV2.settlementFactory_settleBatchExtraObservers iface settleBatchArg === []

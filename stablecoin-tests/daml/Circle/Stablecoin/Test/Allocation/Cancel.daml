@@ -1,0 +1,298 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | `Allocation_Cancel` tests.
+module Circle.Stablecoin.Test.Allocation.Cancel where
+
+import DA.Assert ((===))
+import DA.Optional (isNone)
+import DA.Set qualified as Set
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, days, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Test.Allocation.Common
+import Circle.Stablecoin.Test.Common (usdcMetadata)
+import Circle.Stablecoin.Test.TransferFactory.Common (holdingsChangeEvents)
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1
+import Splice.TokenStandard.Utils (basicAccount, reasonFromMeta, reasonToMeta, v1HistoryTagAsUnlockV1)
+
+test_allocation_cancel_happy_path : Script ()
+test_allocation_cancel_happy_path = script do
+  f <- setupAllocateFixture "cancel-happy" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  result <- submitCancel f allocationIfaceCid
+  case result.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> abort "expected Cancelled"
+  -- Executor cancel: tagged as a v1 unlock, but not as an admin expiry.
+  result.meta === v1HistoryTagAsUnlockV1 usdcMetadata
+  authorizerHoldingsAfter <- query @CircleStablecoinHolding f.authorizer
+  case authorizerHoldingsAfter of
+    [(freshCid, freshHolding)] -> do
+      isNone freshHolding.lock === True
+      freshHolding.amount === 10.0
+      freshHolding.account === basicAccount f.authorizer
+      TextMap.lookup f.instrumentId.id result.authorizerHoldingCids ===
+        Some [toInterfaceContractId @HoldingV2.Holding freshCid]
+    _ -> abort "expected exactly one fresh unlocked holding"
+  None <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  pure ()
+
+-- | Cancel has no time gate: committed allocations pre-deadline are still
+-- cancellable by executors.
+test_allocation_cancel_committed_before_deadline : Script ()
+test_allocation_cancel_committed_before_deadline = script do
+  f <- setupAllocateFixture "cancel-committed-early" False
+  allocationIfaceCid <- setupCancelAllocation f
+    ((cancelSpec f) with committed = True)
+  result <- submitCancel f allocationIfaceCid
+  case result.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> abort "expected Cancelled"
+
+-- | Net-zero allocation cancels cleanly with an empty holdings surface.
+test_allocation_cancel_net_zero : Script ()
+test_allocation_cancel_net_zero = script do
+  f <- setupAllocateFixture "cancel-net-zero" False
+  let netZeroSpec = (cancelSpec f) with
+        transferLegSides =
+          [ customLeg "leg-out" AllocationV2.SenderSide (basicAccount f.executor) 5.0 f.instrumentId.id
+          , customLeg "leg-in"  AllocationV2.ReceiverSide (basicAccount f.executor) 5.0 f.instrumentId.id
+          ]
+  result <- submitAllocate f netZeroSpec []
+  allocationIfaceCid <- expectCompleted result
+  cancelResult <- submitCancel f allocationIfaceCid
+  case cancelResult.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> abort "expected Cancelled"
+  TextMap.toList cancelResult.authorizerHoldingCids === []
+  None <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor allocationIfaceCid
+  pure ()
+
+-- | Actors missing an executor: reject.
+test_allocation_cancel_rejects_missing_executor : Script ()
+test_allocation_cancel_rejects_missing_executor = script do
+  f <- setupAllocateFixture "cancel-no-executor" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  submitMustFail (actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = []
+      extraArgs
+
+-- | Admin can cancel once the settlement deadline has passed. Operational
+-- cleanup path when the executors go dark on a stuck allocation. Matches
+-- Splice's `allocationV2_cancelDefaultImpl`.
+test_allocation_cancel_admin_after_deadline : Script ()
+test_allocation_cancel_admin_after_deadline = script do
+  f <- setupAllocateFixture "cancel-admin-expired" False
+  allocationIfaceCid <- setupCancelAllocation f
+    ((defaultSpec f) with settlementDeadline = Some (addRelTime f.now (seconds 1)))
+  passTime (seconds 2)
+  result <- submit (actAs f.admin <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.admin]
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> abort "expected Cancelled from admin post-expiry"
+
+-- | Admin cannot cancel before the settlement deadline. Only executors
+-- can cancel while the settlement window is still open.
+test_allocation_cancel_rejects_admin_before_deadline : Script ()
+test_allocation_cancel_rejects_admin_before_deadline = script do
+  f <- setupAllocateFixture "cancel-admin-live" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  submitMustFail (actAs f.admin <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.admin]
+      extraArgs
+
+-- | Admin can cancel a no-deadline allocation once its per-iteration
+-- `expiresAt` has elapsed (~90 days after promote). Without any deadline
+-- the chain-wide fund-recovery window would be indefinite, so `expiresAt`
+-- carries the guarantee alone. Matches Splice's
+-- `allocationV2_cancelDefaultImpl`.
+test_allocation_cancel_admin_no_deadline : Script ()
+test_allocation_cancel_admin_no_deadline = script do
+  f <- setupAllocateFixture "cancel-admin-no-deadline" False
+  allocationIfaceCid <- setupCancelAllocation f
+    ((defaultSpec f) with
+      settlementDeadline = None
+      committed = False)
+  -- Pre-expiry admin Cancel is rejected.
+  submitMustFail (actAs f.admin <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.admin]
+      extraArgs
+  -- Advance past the 90-day per-iteration expiresAt.
+  passTime (days 90)
+  passTime (seconds 1)
+  result <- submit (actAs f.admin <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.admin]
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> abort "expected Cancelled from admin on no-deadline allocation"
+
+-- | Actors set must exactly equal one of the allowed sets — extras beyond
+-- the executor set are rejected (matching Splice's `checkActors` +
+-- `isEqualSetR` semantics).
+test_allocation_cancel_rejects_executors_plus_extras : Script ()
+test_allocation_cancel_rejects_executors_plus_extras = script do
+  f <- setupAllocateFixture "cancel-executors-extras" False
+  extra <- allocateParty "cancel-executors-extras-extra"
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  submitMustFail (actAs f.admin <> actAs f.executor <> actAs extra <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.executor, extra]
+      extraArgs
+
+-- | Admin path likewise requires `actors == [admin]` exactly — extras
+-- alongside the admin are rejected.
+test_allocation_cancel_rejects_admin_plus_extras : Script ()
+test_allocation_cancel_rejects_admin_plus_extras = script do
+  f <- setupAllocateFixture "cancel-admin-extras" False
+  extra <- allocateParty "cancel-admin-extras-extra"
+  allocationIfaceCid <- setupCancelAllocation f
+    ((defaultSpec f) with settlementDeadline = Some (addRelTime f.now (seconds 1)))
+  passTime (seconds 2)
+  submitMustFail (actAs f.admin <> actAs extra <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.admin, extra]
+      extraArgs
+
+-- | Instrument paused: reject.
+test_allocation_cancel_rejects_when_paused : Script ()
+test_allocation_cancel_rejects_when_paused = script do
+  f <- setupAllocateFixture "cancel-paused" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  pausedDisclosure <- replaceState f Set.empty True
+  submitMustFail (actAs f.executor <> disclose pausedDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.executor]
+      extraArgs
+
+-- | Cancel is not blocklist-gated: authorizer blocklist does not block recovery.
+test_allocation_cancel_allows_blocklisted_authorizer : Script ()
+test_allocation_cancel_allows_blocklisted_authorizer = script do
+  f <- setupAllocateFixture "cancel-blk-authorizer" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  blkDisclosure <- replaceState f (Set.fromList [f.authorizer]) False
+  result <- submit (actAs f.admin <> actAs f.executor <> disclose blkDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.executor]
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> abort "expected Cancelled"
+
+-- | Blocklisted otherside is likewise not a Cancel gate.
+test_allocation_cancel_allows_blocklisted_otherside : Script ()
+test_allocation_cancel_allows_blocklisted_otherside = script do
+  f <- setupAllocateFixture "cancel-blk-otherside" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  blkDisclosure <- replaceState f (Set.fromList [f.executor]) False
+  result <- submit (actAs f.admin <> actAs f.executor <> disclose blkDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.executor]
+      extraArgs
+  case result.output of
+    AllocationV2.AllocationResult_Cancelled -> pure ()
+    _ -> abort "expected Cancelled"
+
+-- | `extraArgs.meta` round-trips into the AllocationResult.
+test_allocation_cancel_forwards_extra_args_meta : Script ()
+test_allocation_cancel_forwards_extra_args_meta = script do
+  f <- setupAllocateFixture "cancel-meta" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  let commandMeta = Metadata with
+        values = TextMap.fromList [("circle-command-id", "cancel-command-id")]
+      correlatingExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = commandMeta
+  result <- submit (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.executor]
+      extraArgs = correlatingExtraArgs
+  result.meta === v1HistoryTagAsUnlockV1 commandMeta
+
+-- | The unlock event names the cancel, so an indexer cannot read returned
+-- backing as a settled allocation.
+test_allocation_cancel_unlock_event_names_the_cancel : Script ()
+test_allocation_cancel_unlock_event_names_the_cancel = script do
+  f <- setupAllocateFixture "cancel-unlock-reason" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  (_, tree) <- submitResultAndTree
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.executor]
+      extraArgs
+  [unlockChange] <- pure (holdingsChangeEvents tree)
+  unlockChange.transferLegSides === []
+  reasonFromMeta unlockChange.extraArgs.meta ===
+    "allocation cancelled"
+
+-- | A reason the caller puts in `extraArgs.meta` rides on the result, where
+-- the caller can read it back, and does not displace the registry's reason on
+-- the event, which is what an indexer reads.
+test_allocation_cancel_event_reason_survives_caller_reason : Script ()
+test_allocation_cancel_event_reason_survives_caller_reason = script do
+  f <- setupAllocateFixture "cancel-caller-reason" False
+  allocationIfaceCid <- setupCancelAllocation f (cancelSpec f)
+  let callerExtraArgs = ExtraArgs with
+        context = emptyChoiceContext
+        meta = reasonToMeta "closing out the arrangement" (Metadata with
+          values = TextMap.fromList [("circle-command-id", "cancel-correlation-id")])
+  (result, tree) <- submitResultAndTree
+    (actAs f.admin <> actAs f.executor <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.executor]
+      extraArgs = callerExtraArgs
+  [unlockChange] <- pure (holdingsChangeEvents tree)
+  -- The whole event meta, not just the reason: the caller's metadata is
+  -- not the base, so nothing of theirs can be displaced by ours.
+  unlockChange.extraArgs.meta === reasonToMeta "allocation cancelled" emptyMetadata
+  reasonFromMeta result.meta === "closing out the arrangement"
+
+-- | The admin's expiry-recovery path is a different event from an executor
+-- cancel, and the `AllocationResult` meta already distinguishes the two.
+test_allocation_admin_cancel_unlock_event_names_the_expiry : Script ()
+test_allocation_admin_cancel_unlock_event_names_the_expiry = script do
+  f <- setupAllocateFixture "admin-cancel-unlock-reason" False
+  allocationIfaceCid <- setupCancelAllocation f
+    ((defaultSpec f) with
+      settlementDeadline = None
+      committed = False)
+  passTime (days 90)
+  passTime (seconds 1)
+  (result, tree) <- submitResultAndTree
+    (actAs f.admin <> disclose f.stateDisclosure) $
+    exerciseCmd allocationIfaceCid AllocationV2.Allocation_Cancel with
+      actors = [f.admin]
+      extraArgs
+  [unlockChange] <- pure (holdingsChangeEvents tree)
+  unlockChange.transferLegSides === []
+  reasonFromMeta unlockChange.extraArgs.meta === "cancelled expired allocation"
+  -- The event and the result have to agree, which is the whole point of the
+  -- separate reason; asserting only the event would let them drift.
+  reasonFromMeta result.meta === "cancelled expired allocation"

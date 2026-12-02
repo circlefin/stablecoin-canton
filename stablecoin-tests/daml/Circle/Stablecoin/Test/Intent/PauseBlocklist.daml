@@ -1,0 +1,364 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Pause / unpause and blocklist / unblocklist intent tests.
+module Circle.Stablecoin.Test.Intent.PauseBlocklist where
+
+import DA.Assert ((===))
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Test.Common (
+    commandExtraArgs,
+    queryBlocklistEntries,
+    usdcInstrumentId,
+  )
+import Circle.Stablecoin.Test.Intent.Common
+import Circle.Stablecoin.Common.Types
+
+test_intent_pause_sets_paused : Script ()
+test_intent_pause_sets_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-pause" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  nextStateCid <- submitIntent
+    admin relayer stateCid pauser PauseArgs expiresAt 0 [(0, signature)]
+  Some nextState <- queryContractId admin nextStateCid
+  nextState.paused === True
+  Map.lookup pauser nextState.authorizedSignerNonces === Some 1
+
+test_intent_unpause_clears_paused : Script ()
+test_intent_unpause_clears_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-unpause" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  -- First pause to set the baseline.
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent
+    admin relayer stateCid pauser PauseArgs expiresAt 0 [(0, pauseSig)]
+  -- Then unpause.
+  unpauseSig <-
+    signIntent admin pauser pauserKey.privateKey 1 expiresAt UnpauseArgs
+  unpausedStateCid <- submitIntent
+    admin relayer pausedStateCid pauser UnpauseArgs expiresAt 1 [(0, unpauseSig)]
+  Some unpausedState <- queryContractId admin unpausedStateCid
+  unpausedState.paused === False
+  Map.lookup pauser unpausedState.authorizedSignerNonces === Some 2
+
+test_intent_pause_is_idempotent : Script ()
+test_intent_pause_is_idempotent = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-pause-idempotent"
+      ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  sig0 <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  pausedCid <- submitIntent
+    admin relayer stateCid pauser PauseArgs expiresAt 0 [(0, sig0)]
+  -- Second pause while already paused succeeds; paused stays True, nonce bumps.
+  sig1 <- signIntent admin pauser pauserKey.privateKey 1 expiresAt PauseArgs
+  repausedCid <- submitIntent
+    admin relayer pausedCid pauser PauseArgs expiresAt 1 [(0, sig1)]
+  Some repausedState <- queryContractId admin repausedCid
+  repausedState.paused === True
+  Map.lookup pauser repausedState.authorizedSignerNonces === Some 2
+
+test_intent_pause_emits_admin_event_and_preserves_correlation : Script ()
+test_intent_pause_emits_admin_event_and_preserves_correlation = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState
+      "intent-pause-emit" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  let extraArgs = commandExtraArgs "pause-command-id"
+  tree <- submitIntentTreeWithExtraArgs
+    admin relayer stateCid pauser PauseArgs expiresAt 0 [(0, signature)] extraArgs
+  assertMsg "AdminEvent_Paused was not exercised"
+    ("AdminEvent_Paused" `elem` treeExercisedChoices tree)
+  case intentChoiceArguments tree of
+    [intentArgument] -> intentArgument.extraArgs === extraArgs
+    _ -> abort "expected exactly one signed-intent exercise"
+
+test_intent_unpause_emits_admin_event : Script ()
+test_intent_unpause_emits_admin_event = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState
+      "intent-unpause-emit" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  signature <-
+    signIntent admin pauser pauserKey.privateKey 0 expiresAt UnpauseArgs
+  tree <- submitIntentTree
+    admin relayer stateCid pauser UnpauseArgs expiresAt 0 [(0, signature)]
+  assertMsg "AdminEvent_Unpaused was not exercised"
+    ("AdminEvent_Unpaused" `elem` treeExercisedChoices tree)
+
+test_intent_unpause_is_idempotent : Script ()
+test_intent_unpause_is_idempotent = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "intent-unpause-idempotent"
+      ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  -- State is already unpaused; unpause anyway.
+  sig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt UnpauseArgs
+  unpausedCid <- submitIntent
+    admin relayer stateCid pauser UnpauseArgs expiresAt 0 [(0, sig)]
+  Some unpausedState <- queryContractId admin unpausedCid
+  unpausedState.paused === False
+  Map.lookup pauser unpausedState.authorizedSignerNonces === Some 1
+
+test_intent_blocklist_adds_target : Script ()
+test_intent_blocklist_adds_target = script do
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  target <- allocateParty "intent-blocklist-target"
+  (admin, relayer, blocklister, _, stateCid) <-
+    createBlocklistIntentState
+      "intent-blocklist" blocklisterKey.publicKey unblocklisterKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = BlocklistArgs target
+  signature <-
+    signIntent admin blocklister blocklisterKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent
+    admin relayer stateCid blocklister args expiresAt 0 [(0, signature)]
+  Some nextState <- queryContractId admin nextStateCid
+  entries <- queryBlocklistEntries admin (usdcInstrumentId admin)
+  Set.member target entries === True
+  Map.lookup blocklister nextState.authorizedSignerNonces === Some 1
+
+test_intent_unblocklist_removes_target : Script ()
+test_intent_unblocklist_removes_target = script do
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  target <- allocateParty "intent-unblocklist-target"
+  (admin, relayer, blocklister, unblocklister, stateCid) <-
+    createBlocklistIntentState
+      "intent-unblocklist" blocklisterKey.publicKey unblocklisterKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  -- First blocklist the target, signed by the blocklister.
+  blocklistSig <- signIntent
+    admin blocklister blocklisterKey.privateKey 0 expiresAt (BlocklistArgs target)
+  blocklistedStateCid <- submitIntent
+    admin relayer stateCid blocklister (BlocklistArgs target) expiresAt 0
+      [(0, blocklistSig)]
+  -- Then unblocklist, signed by the unblocklister (a different party).
+  unblocklistSig <- signIntent
+    admin unblocklister unblocklisterKey.privateKey 0 expiresAt
+      (UnblocklistArgs target)
+  unblocklistedStateCid <- submitIntent
+    admin relayer blocklistedStateCid unblocklister (UnblocklistArgs target)
+      expiresAt 0 [(0, unblocklistSig)]
+  Some unblocklistedState <- queryContractId admin unblocklistedStateCid
+  entries <- queryBlocklistEntries admin (usdcInstrumentId admin)
+  Set.member target entries === False
+  Map.lookup blocklister unblocklistedState.authorizedSignerNonces === Some 1
+  Map.lookup unblocklister unblocklistedState.authorizedSignerNonces === Some 1
+
+test_intent_blocklist_is_idempotent : Script ()
+test_intent_blocklist_is_idempotent = script do
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  target <- allocateParty "intent-blocklist-idempotent-target"
+  (admin, relayer, blocklister, _, stateCid) <-
+    createBlocklistIntentState
+      "intent-blocklist-idempotent"
+      blocklisterKey.publicKey unblocklisterKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = BlocklistArgs target
+  sig0 <- signIntent admin blocklister blocklisterKey.privateKey 0 expiresAt args
+  blocklistedCid <- submitIntent
+    admin relayer stateCid blocklister args expiresAt 0 [(0, sig0)]
+  -- Blocklisting an already-blocklisted target succeeds; blocklist stays
+  -- membership-equivalent and the nonce advances.
+  sig1 <- signIntent admin blocklister blocklisterKey.privateKey 1 expiresAt args
+  reblocklistedCid <- submitIntent
+    admin relayer blocklistedCid blocklister args expiresAt 1 [(0, sig1)]
+  Some reblocklistedState <- queryContractId admin reblocklistedCid
+  entries <- queryBlocklistEntries admin (usdcInstrumentId admin)
+  Set.member target entries === True
+  Map.lookup blocklister reblocklistedState.authorizedSignerNonces === Some 2
+
+test_intent_blocklist_emits_admin_event : Script ()
+test_intent_blocklist_emits_admin_event = script do
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  target <- allocateParty "intent-blocklist-emit-target"
+  (admin, relayer, blocklister, _, stateCid) <-
+    createBlocklistIntentState
+      "intent-blocklist-emit"
+      blocklisterKey.publicKey unblocklisterKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = BlocklistArgs target
+  signature <-
+    signIntent admin blocklister blocklisterKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    admin relayer stateCid blocklister args expiresAt 0 [(0, signature)]
+  assertMsg "AdminEvent_Blocklisted was not exercised"
+    ("AdminEvent_Blocklisted" `elem` treeExercisedChoices tree)
+
+test_intent_unblocklist_emits_admin_event : Script ()
+test_intent_unblocklist_emits_admin_event = script do
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  target <- allocateParty "intent-unblocklist-emit-target"
+  (admin, relayer, _, unblocklister, stateCid) <-
+    createBlocklistIntentState
+      "intent-unblocklist-emit"
+      blocklisterKey.publicKey unblocklisterKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UnblocklistArgs target
+  signature <-
+    signIntent admin unblocklister unblocklisterKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    admin relayer stateCid unblocklister args expiresAt 0 [(0, signature)]
+  assertMsg "AdminEvent_Unblocklisted was not exercised"
+    ("AdminEvent_Unblocklisted" `elem` treeExercisedChoices tree)
+
+test_intent_unblocklist_is_idempotent : Script ()
+test_intent_unblocklist_is_idempotent = script do
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  target <- allocateParty "intent-unblocklist-idempotent-target"
+  (admin, relayer, _, unblocklister, stateCid) <-
+    createBlocklistIntentState
+      "intent-unblocklist-idempotent"
+      blocklisterKey.publicKey unblocklisterKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UnblocklistArgs target
+  -- Target is not on the blocklist; unblocklisting anyway is a no-op that
+  -- still bumps the nonce.
+  sig <-
+    signIntent admin unblocklister unblocklisterKey.privateKey 0 expiresAt args
+  unblocklistedCid <- submitIntent
+    admin relayer stateCid unblocklister args expiresAt 0 [(0, sig)]
+  Some unblocklistedState <- queryContractId admin unblocklistedCid
+  entries <- queryBlocklistEntries admin (usdcInstrumentId admin)
+  Set.member target entries === False
+  Map.lookup unblocklister unblocklistedState.authorizedSignerNonces === Some 1
+
+-- | Blocklisting a target succeeds while the instrument is paused.
+-- In `createIntentState`, blocklister = owner; pauser has a separate key.
+test_intent_blocklist_succeeds_while_paused : Script ()
+test_intent_blocklist_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  target <- allocateParty "blocklist-paused-target"
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "blocklist-paused" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent admin relayer stateCid pauser PauseArgs expiresAt 0
+    [(0, pauseSig)]
+  let args = BlocklistArgs target
+  sig <- signIntent admin owner ownerKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent admin relayer pausedStateCid owner args expiresAt 0
+    [(0, sig)]
+  Some nextState <- queryContractId admin nextStateCid
+  nextState.paused === True
+  entries <- queryBlocklistEntries admin (usdcInstrumentId admin)
+  Set.member target entries === True
+
+-- | Unblocklisting a target succeeds while the instrument is paused.
+-- In `createIntentState`, unblocklister = owner; blocklister = owner.
+test_intent_unblocklist_succeeds_while_paused : Script ()
+test_intent_unblocklist_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  target <- allocateParty "unblocklist-paused-target"
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "unblocklist-paused" ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  blocklistSig <- signIntent admin owner ownerKey.privateKey 0 expiresAt (BlocklistArgs target)
+  blocklistedStateCid <- submitIntent admin relayer stateCid owner (BlocklistArgs target)
+    expiresAt 0 [(0, blocklistSig)]
+  pauseSig <- signIntent admin pauser pauserKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent admin relayer blocklistedStateCid pauser PauseArgs
+    expiresAt 0 [(0, pauseSig)]
+  let args = UnblocklistArgs target
+  sig <- signIntent admin owner ownerKey.privateKey 1 expiresAt args
+  nextStateCid <- submitIntent admin relayer pausedStateCid owner args expiresAt 1
+    [(0, sig)]
+  Some nextState <- queryContractId admin nextStateCid
+  nextState.paused === True
+  entries <- queryBlocklistEntries admin (usdcInstrumentId admin)
+  Set.member target entries === False
+
+-- | The blocklister role and the unblocklister role are an intentional
+-- security boundary: neither can perform the other's action. Both
+-- rejections must abort so the actor's nonce is preserved for a legitimate
+-- retry.
+test_intent_rejects_blocklister_unblocklisting : Script ()
+test_intent_rejects_blocklister_unblocklisting = script do
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  target <- allocateParty "intent-cross-role-block-unblock-target"
+  (admin, relayer, blocklister, _, stateCid) <-
+    createBlocklistIntentState
+      "intent-cross-role-block-unblock"
+      blocklisterKey.publicKey unblocklisterKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UnblocklistArgs target
+  signature <-
+    signIntent admin blocklister blocklisterKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    admin relayer stateCid blocklister args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid blocklister 0
+
+test_intent_rejects_unblocklister_blocklisting : Script ()
+test_intent_rejects_unblocklister_blocklisting = script do
+  blocklisterKey <- secp256k1generatekeypair
+  unblocklisterKey <- secp256k1generatekeypair
+  target <- allocateParty "intent-cross-role-unblock-block-target"
+  (admin, relayer, _, unblocklister, stateCid) <-
+    createBlocklistIntentState
+      "intent-cross-role-unblock-block"
+      blocklisterKey.publicKey unblocklisterKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = BlocklistArgs target
+  signature <-
+    signIntent admin unblocklister unblocklisterKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    admin relayer stateCid unblocklister args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid unblocklister 0

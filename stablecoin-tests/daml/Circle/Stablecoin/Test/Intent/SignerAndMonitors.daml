@@ -1,0 +1,554 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Signer-key and monitor intent tests.
+module Circle.Stablecoin.Test.Intent.SignerAndMonitors where
+
+import DA.Assert ((===))
+import DA.Foldable (forA_, mapA_)
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.Text qualified as Text
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.AdminEventEmitter
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Instrument.TotalSupply (
+    CircleStablecoinTotalSupply(..),
+    TotalSupply_Increment(..),
+  )
+import Circle.Stablecoin.Instrument.TransferEventEmitter (CircleStablecoinTransferEventEmitter(..))
+import Circle.Stablecoin.Test.Common (
+    queryBlocklistEntries,
+    usdcInstrumentId,
+  )
+import Circle.Stablecoin.Test.Intent.Common
+import Circle.Stablecoin.Common.Types
+
+test_intent_set_signer_key_registers_and_emits_event : Script ()
+test_intent_set_signer_key_registers_and_emits_event = script do
+  ownerKey <- secp256k1generatekeypair
+  targetKey <- secp256k1generatekeypair
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-register" ownerKey.publicKey None None True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      keys = [targetKey.publicKey]
+      args = SetAuthorizedSignerKeyArgs fixture.target keys 1
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+  Some (_, state) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  Map.lookup fixture.target state.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys; threshold = 1)
+  Map.lookup fixture.target state.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+  assertSignerKeySetEvent tree fixture.target keys 1
+
+test_intent_set_signer_key_rotation_preserves_target_nonce : Script ()
+test_intent_set_signer_key_rotation_preserves_target_nonce = script do
+  ownerKey <- secp256k1generatekeypair
+  oldTargetKey <- secp256k1generatekeypair
+  newTargetKey <- secp256k1generatekeypair
+  let oldConfig = SignerKeyConfig with
+        keys = [oldTargetKey.publicKey]
+        threshold = 1
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-rotate" ownerKey.publicKey (Some oldConfig) (Some 8) True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      keys = [newTargetKey.publicKey]
+      args = SetAuthorizedSignerKeyArgs fixture.target keys 1
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+  Some state <- queryContractId fixture.admin nextStateCid
+  Map.lookup fixture.target state.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys; threshold = 1)
+  Map.lookup fixture.target state.authorizedSignerNonces === Some 8
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+
+test_intent_set_signer_key_readding_gc_party_preserves_nonce : Script ()
+test_intent_set_signer_key_readding_gc_party_preserves_nonce = script do
+  ownerKey <- secp256k1generatekeypair
+  targetKey <- secp256k1generatekeypair
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-readd" ownerKey.publicKey None (Some 8) True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      keys = [targetKey.publicKey]
+      args = SetAuthorizedSignerKeyArgs fixture.target keys 1
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+  Some state <- queryContractId fixture.admin nextStateCid
+  Map.lookup fixture.target state.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys; threshold = 1)
+  Map.lookup fixture.target state.authorizedSignerNonces === Some 8
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 1
+
+test_intent_set_signer_key_case_only_config_is_no_op : Script ()
+test_intent_set_signer_key_case_only_config_is_no_op = script do
+  ownerKey <- secp256k1generatekeypair
+  targetKey <- secp256k1generatekeypair
+  let config = SignerKeyConfig with keys = [targetKey.publicKey]; threshold = 1
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-no-op" ownerKey.publicKey (Some config) (Some 8) True
+  Some originalState <- queryContractId fixture.admin fixture.stateCid
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = SetAuthorizedSignerKeyArgs
+        fixture.target (map Text.asciiToUpper config.keys) config.threshold
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+  Some (nextStateCid, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  nextState.authorizedSignerKeys === originalState.authorizedSignerKeys
+  Map.lookup fixture.target nextState.authorizedSignerNonces === Some 8
+  Map.lookup fixture.owner nextState.authorizedSignerNonces === Some 1
+  assertMsg "case-only signer-key config emitted an event"
+    ("AdminEvent_SignerKeySet" `notElem` treeExercisedChoices tree)
+  submitIntentMustFail
+    fixture.admin fixture.relayer nextStateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+
+test_intent_set_signer_key_owner_rotation_enables_m_of_n : Script ()
+test_intent_set_signer_key_owner_rotation_enables_m_of_n = script do
+  oldOwnerKey <- secp256k1generatekeypair
+  ownerKey0 <- secp256k1generatekeypair
+  ownerKey1 <- secp256k1generatekeypair
+  targetKey <- secp256k1generatekeypair
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-owner-m-of-n" oldOwnerKey.publicKey None None True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      ownerKeys = [ownerKey0.publicKey, ownerKey1.publicKey]
+      rotateArgs = SetAuthorizedSignerKeyArgs fixture.owner ownerKeys 2
+  rotateSignature <- signIntent
+    fixture.admin fixture.owner oldOwnerKey.privateKey 0 expiresAt rotateArgs
+  rotatedStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner rotateArgs expiresAt 0
+      [(0, rotateSignature)]
+  Some rotatedState <- queryContractId fixture.admin rotatedStateCid
+  Map.lookup fixture.owner rotatedState.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys = ownerKeys; threshold = 2)
+  Map.lookup fixture.owner rotatedState.authorizedSignerNonces === Some 1
+
+  let targetKeys = [targetKey.publicKey]
+      registerArgs = SetAuthorizedSignerKeyArgs fixture.target targetKeys 1
+  signature0 <- signIntent
+    fixture.admin fixture.owner ownerKey0.privateKey 1 expiresAt registerArgs
+  signature1 <- signIntent
+    fixture.admin fixture.owner ownerKey1.privateKey 1 expiresAt registerArgs
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer rotatedStateCid fixture.owner registerArgs expiresAt 1
+      [(0, signature0), (1, signature1)]
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  Map.lookup fixture.target nextState.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys = targetKeys; threshold = 1)
+  Map.lookup fixture.target nextState.authorizedSignerNonces === Some 0
+  Map.lookup fixture.owner nextState.authorizedSignerNonces === Some 2
+  assertSignerKeySetEvent tree fixture.target targetKeys 1
+
+test_intent_set_signer_key_reordering_is_not_no_op : Script ()
+test_intent_set_signer_key_reordering_is_not_no_op = script do
+  ownerKey <- secp256k1generatekeypair
+  targetKey0 <- secp256k1generatekeypair
+  targetKey1 <- secp256k1generatekeypair
+  let originalConfig = SignerKeyConfig with
+        keys = [targetKey0.publicKey, targetKey1.publicKey]
+        threshold = 2
+      reorderedKeys = [targetKey1.publicKey, targetKey0.publicKey]
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-reorder" ownerKey.publicKey
+      (Some originalConfig) (Some 8) True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = SetAuthorizedSignerKeyArgs fixture.target reorderedKeys 2
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  Map.lookup fixture.target nextState.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys = reorderedKeys; threshold = 2)
+  Map.lookup fixture.target nextState.authorizedSignerNonces === Some 8
+  Map.lookup fixture.owner nextState.authorizedSignerNonces === Some 1
+  assertSignerKeySetEvent tree fixture.target reorderedKeys 2
+
+test_intent_set_signer_key_threshold_change_is_not_no_op : Script ()
+test_intent_set_signer_key_threshold_change_is_not_no_op = script do
+  ownerKey <- secp256k1generatekeypair
+  targetKey0 <- secp256k1generatekeypair
+  targetKey1 <- secp256k1generatekeypair
+  let keys = [targetKey0.publicKey, targetKey1.publicKey]
+      originalConfig = SignerKeyConfig with keys; threshold = 1
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-threshold" ownerKey.publicKey
+      (Some originalConfig) (Some 8) True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = SetAuthorizedSignerKeyArgs fixture.target keys 2
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  tree <- submitIntentTree
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  Map.lookup fixture.target nextState.authorizedSignerKeys ===
+    Some (SignerKeyConfig with keys; threshold = 2)
+  Map.lookup fixture.target nextState.authorizedSignerNonces === Some 8
+  Map.lookup fixture.owner nextState.authorizedSignerNonces === Some 1
+  assertSignerKeySetEvent tree fixture.target keys 2
+
+test_intent_set_signer_key_rejects_invalid_configs : Script ()
+test_intent_set_signer_key_rejects_invalid_configs = script do
+  ownerKey <- secp256k1generatekeypair
+  targetKey <- secp256k1generatekeypair
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-invalid" ownerKey.publicKey None None True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      invalidArgs =
+        [ SetAuthorizedSignerKeyArgs fixture.target [] 1
+        , SetAuthorizedSignerKeyArgs fixture.target
+            [targetKey.publicKey, targetKey.publicKey] 1
+        , SetAuthorizedSignerKeyArgs fixture.target [targetKey.publicKey] 0
+        , SetAuthorizedSignerKeyArgs fixture.target [targetKey.publicKey] 2
+        , SetAuthorizedSignerKeyArgs fixture.target ["02abcdef"] 1
+        , SetAuthorizedSignerKeyArgs fixture.target
+            [("zz" <> Text.drop 2 targetKey.publicKey)] 1
+        , SetAuthorizedSignerKeyArgs fixture.target
+            [("02" <> Text.drop 2 targetKey.publicKey)] 1
+        ]
+  mapA_ (submitInvalidSignerKeyIntent fixture ownerKey.privateKey expiresAt) invalidArgs
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  Map.lookup fixture.target state.authorizedSignerKeys === None
+  Map.lookup fixture.target state.authorizedSignerNonces === None
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+test_intent_set_signer_key_rejects_non_owner : Script ()
+test_intent_set_signer_key_rejects_non_owner = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  targetKey <- secp256k1generatekeypair
+  (admin, relayer, _, pauser, stateCid) <-
+    createIntentState "set-signer-key-non-owner" ownerKey.publicKey pauserKey.publicKey
+  target <- allocateParty "set-signer-key-non-owner-target"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = SetAuthorizedSignerKeyArgs target [targetKey.publicKey] 1
+  signature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt args
+  submitIntentMustFail admin relayer stateCid pauser args expiresAt 0 [(0, signature)]
+  assertNonce admin stateCid pauser 0
+
+test_intent_set_signer_key_missing_emitter_rolls_back : Script ()
+test_intent_set_signer_key_missing_emitter_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  targetKey <- secp256k1generatekeypair
+  fixture <- createSignerKeyIntentFixture
+    "set-signer-key-missing-emitter" ownerKey.publicKey None None False
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = SetAuthorizedSignerKeyArgs fixture.target [targetKey.publicKey] 1
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner args expiresAt 0
+      [(0, signature)]
+  Some state <- queryContractId fixture.admin fixture.stateCid
+  Map.lookup fixture.target state.authorizedSignerKeys === None
+  Map.lookup fixture.target state.authorizedSignerNonces === None
+  Map.lookup fixture.owner state.authorizedSignerNonces === Some 0
+
+-- | `AdminScope` decodes, but no carrier holds an admin list, so an
+-- owner-signed update to it rolls back without consuming the nonce or
+-- touching any carrier.
+test_intent_update_monitors_rejects_admin_scope : Script ()
+test_intent_update_monitors_rejects_admin_scope = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-monitors-admin-scope" ownerKey.publicKey True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateMonitorsArgs AdminScope [fixture.incomingMonitor]
+  signature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt args
+  submitIntentMustFailWithMessage "admin monitors are not supported"
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner
+    args expiresAt 0 [(0, signature)]
+  assertMonitorsSourceUnchanged fixture
+
+-- | Only the current owner may submit `UpdateMonitorsArgs`.
+test_intent_update_monitors_rejects_non_owner : Script ()
+test_intent_update_monitors_rejects_non_owner = script do
+  ownerKey <- secp256k1generatekeypair
+  pauserKey <- secp256k1generatekeypair
+  incoming <- allocateParty "update-monitors-non-owner-incoming"
+  (admin, relayer, owner, pauser, stateCid) <-
+    createIntentState "update-monitors-non-owner"
+      ownerKey.publicKey pauserKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = UpdateMonitorsArgs PauseScope [incoming]
+  signature <- signIntent admin pauser pauserKey.privateKey 0 expiresAt args
+  submitIntentMustFail
+    admin relayer stateCid pauser args expiresAt 0 [(0, signature)]
+  Some state <- queryContractId admin stateCid
+  Map.lookup owner state.authorizedSignerNonces === Some 0
+  Map.lookup pauser state.authorizedSignerNonces === Some 0
+  Some (_, emitter) <- queryByKey @CircleStablecoinAdminEventEmitter
+    admin (usdcInstrumentId admin)
+  emitter.pauseMonitors === []
+
+-- | Resubmitting the current monitor list still rotates the carrier and
+-- consumes the owner nonce.
+test_intent_update_monitors_to_same_list_still_rotates : Script ()
+test_intent_update_monitors_to_same_list_still_rotates = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-monitors-same-list" ownerKey.publicKey True
+  let monitors = [fixture.incomingMonitor]
+  _ <- submitMonitorsUpdateTree
+    fixture ownerKey.privateKey 0 (UpdateMonitorsArgs PauseScope monitors)
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  Some (seededEmitterCid, _) <- queryByKey @CircleStablecoinAdminEventEmitter
+    fixture.admin (usdcInstrumentId fixture.admin)
+  tree <- submitMonitorsUpdateTree
+    (fixture with stateCid) ownerKey.privateKey 1 (UpdateMonitorsArgs PauseScope monitors)
+  assertMonitorsUpdatedEvent tree PauseScope monitors monitors
+  None <- queryContractId fixture.admin seededEmitterCid
+  Some (replacementCid, replacement) <-
+    queryByKey @CircleStablecoinAdminEventEmitter
+      fixture.admin (usdcInstrumentId fixture.admin)
+  (replacementCid /= seededEmitterCid) === True
+  replacement.pauseMonitors === monitors
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  assertStateNonce nextState fixture.owner 2
+
+-- | Monitor rotation is not pause-gated.
+test_intent_update_monitors_while_paused : Script ()
+test_intent_update_monitors_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-monitors-paused" ownerKey.publicKey True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  pauseSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner PauseArgs
+    expiresAt 0 [(0, pauseSignature)]
+  Some pausedState <- queryContractId fixture.admin pausedStateCid
+  pausedState.paused === True
+  let newMonitors = [fixture.incomingMonitor]
+  tree <- submitMonitorsUpdateTree
+    (fixture with stateCid = pausedStateCid) ownerKey.privateKey 1
+    (UpdateMonitorsArgs PauseScope newMonitors)
+  assertMonitorsUpdatedEvent tree PauseScope [] newMonitors
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  nextState.paused === True
+  assertStateNonce nextState fixture.owner 2
+  Some (_, replacement) <- queryByKey @CircleStablecoinAdminEventEmitter
+    fixture.admin (usdcInstrumentId fixture.admin)
+  replacement.pauseMonitors === newMonitors
+
+-- | The owner may be a monitor.
+test_intent_update_monitors_to_current_owner : Script ()
+test_intent_update_monitors_to_current_owner = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-monitors-to-owner" ownerKey.publicKey True
+  let newMonitors = [fixture.owner]
+  tree <- submitMonitorsUpdateTree
+    fixture ownerKey.privateKey 0 (UpdateMonitorsArgs KeyRotationScope newMonitors)
+  assertMonitorsUpdatedEvent tree KeyRotationScope [] newMonitors
+  Some (_, replacement) <- queryByKey @CircleStablecoinAdminEventEmitter
+    fixture.admin (usdcInstrumentId fixture.admin)
+  replacement.keyRotationMonitors === newMonitors
+
+-- | Blocklisting does not bar a party from the monitor set.
+test_intent_update_monitors_to_blocklisted_party : Script ()
+test_intent_update_monitors_to_blocklisted_party = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-monitors-blocklisted" ownerKey.publicKey True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      listed = fixture.incomingMonitor
+  blocklistSignature <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt (BlocklistArgs listed)
+  blocklistedStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner
+    (BlocklistArgs listed) expiresAt 0 [(0, blocklistSignature)]
+  let newMonitors = [listed]
+  tree <- submitMonitorsUpdateTree
+    (fixture with stateCid = blocklistedStateCid) ownerKey.privateKey 1
+    (UpdateMonitorsArgs BlocklistScope newMonitors)
+  assertMonitorsUpdatedEvent tree BlocklistScope [] newMonitors
+  entries <-
+    queryBlocklistEntries fixture.admin (usdcInstrumentId fixture.admin)
+  Set.member listed entries === True
+  Some (_, replacement) <- queryByKey @CircleStablecoinAdminEventEmitter
+    fixture.admin (usdcInstrumentId fixture.admin)
+  replacement.blocklistMonitors === newMonitors
+
+-- | Each event-scope update replaces only the carrier that owns its scope, emits
+-- `AdminEvent_MonitorsUpdated` with the old and new lists before the
+-- replacement, and leaves every other scope untouched.
+test_intent_update_scope_monitors_replaces_only_owning_carrier : Script ()
+test_intent_update_scope_monitors_replaces_only_owning_carrier = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-scope-monitors-success" ownerKey.publicKey True
+  movement <- allocateParty "update-scope-movement"
+  supply <- allocateParty "update-scope-supply"
+  blocklist <- allocateParty "update-scope-blocklist"
+  pause <- allocateParty "update-scope-pause"
+  keyRotation <- allocateParty "update-scope-key-rotation"
+  mintConfig <- allocateParty "update-scope-mint-config"
+  let updates =
+        [ (MovementScope, [movement], "TransferEventEmitter_UpdateMonitors")
+        , (SupplyScope, [supply], "TotalSupply_UpdateMonitors")
+        , (BlocklistScope, [blocklist], "AdminEventEmitter_UpdateMonitors")
+        , (PauseScope, [pause], "AdminEventEmitter_UpdateMonitors")
+        , (KeyRotationScope, [keyRotation], "AdminEventEmitter_UpdateMonitors")
+        , (MintConfigScope, [mintConfig], "AdminEventEmitter_UpdateMonitors")
+        ]
+  forA_ (zip [0 .. length updates - 1] updates) $ \(nonce, (scope, newMonitors, replacement)) -> do
+    Some (stateCid, _) <- queryByKey @CircleStablecoinState
+      fixture.admin (usdcInstrumentId fixture.admin)
+    tree <- submitMonitorsUpdateTree
+      (fixture with stateCid) ownerKey.privateKey nonce
+      (UpdateMonitorsArgs scope newMonitors)
+    assertMonitorsUpdatedEvent tree scope [] newMonitors
+    treeExercisedChoices tree ===
+      [ "CircleStablecoinState_ExerciseChoiceFromIntent"
+      , "AdminEvent_MonitorsUpdated"
+      , replacement
+      ]
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  assertStateNonce nextState fixture.owner 6
+  Some (_, adminEmitter) <- queryByKey @CircleStablecoinAdminEventEmitter
+    fixture.admin (usdcInstrumentId fixture.admin)
+  adminEmitter.blocklistMonitors === [blocklist]
+  adminEmitter.pauseMonitors === [pause]
+  adminEmitter.keyRotationMonitors === [keyRotation]
+  adminEmitter.mintConfigMonitors === [mintConfig]
+  Some (supplyCid, supplyCarrier) <- queryByKey @CircleStablecoinTotalSupply
+    fixture.admin (usdcInstrumentId fixture.admin)
+  supplyCarrier.supplyMonitors === [supply]
+  supplyCarrier.amount === 10.0
+  Some (_, transferEmitter) <- queryByKey @CircleStablecoinTransferEventEmitter
+    fixture.admin (usdcInstrumentId fixture.admin)
+  transferEmitter.movementMonitors === [movement]
+  -- Scope parties are choice observers, not stakeholders of their carrier.
+  None <- queryContractId supply supplyCid
+  incrementResult <- submit fixture.admin $
+    exerciseCmd supplyCid TotalSupply_Increment with delta = 1.0
+  let nextSupplyCid = incrementResult.totalSupplyCid
+  Some (currentSupplyCid, currentSupply) <- queryByKey @CircleStablecoinTotalSupply
+    fixture.admin (usdcInstrumentId fixture.admin)
+  currentSupplyCid === nextSupplyCid
+  currentSupply.amount === 11.0
+  currentSupply.supplyMonitors === [supply]
+
+-- | A second update of the same scope reports the previous list as old.
+test_intent_update_scope_monitors_reports_previous_list : Script ()
+test_intent_update_scope_monitors_reports_previous_list = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-scope-monitors-previous" ownerKey.publicKey True
+  first <- allocateParty "update-scope-previous-first"
+  second <- allocateParty "update-scope-previous-second"
+  _ <- submitMonitorsUpdateTree fixture ownerKey.privateKey 0
+    (UpdateMonitorsArgs KeyRotationScope [first])
+  Some (stateCid, _) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  tree <- submitMonitorsUpdateTree (fixture with stateCid) ownerKey.privateKey 1
+    (UpdateMonitorsArgs KeyRotationScope [second])
+  assertMonitorsUpdatedEvent tree KeyRotationScope [first] [second]
+
+-- | Duplicate parties roll the intent back for every scope.
+test_intent_update_scope_monitors_rejects_duplicates : Script ()
+test_intent_update_scope_monitors_rejects_duplicates = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-scope-monitors-duplicates" ownerKey.publicKey True
+  duplicate <- allocateParty "update-scope-monitor-duplicate"
+  forA_ allScopes $ \scope -> do
+    submitMonitorsUpdateMustFail fixture ownerKey.privateKey
+      (UpdateMonitorsArgs scope [duplicate, duplicate])
+    assertMonitorsSourceUnchanged fixture
+
+-- | A missing admin emitter aborts the update for every scope, since the audit
+-- event is emitted there.
+test_intent_update_scope_monitors_missing_admin_emitter_rolls_back : Script ()
+test_intent_update_scope_monitors_missing_admin_emitter_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  fixture <- createMonitorsIntentFixture
+    "update-scope-monitors-missing-emitter" ownerKey.publicKey False
+  forA_ allScopes $ \scope -> do
+    submitMonitorsUpdateMustFail fixture ownerKey.privateKey
+      (UpdateMonitorsArgs scope [])
+    assertMonitorsSourceUnchanged fixture
+
+-- | A missing owning carrier aborts the update without emitting the event or
+-- consuming the nonce.
+test_intent_update_scope_monitors_missing_carrier_rolls_back : Script ()
+test_intent_update_scope_monitors_missing_carrier_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  supplyFixture <- createMonitorsIntentFixture
+    "update-scope-monitors-missing-supply" ownerKey.publicKey True
+  submit supplyFixture.admin $ archiveCmd supplyFixture.supplyCid
+  submitMonitorsUpdateMustFail supplyFixture ownerKey.privateKey
+    (UpdateMonitorsArgs SupplyScope [])
+  assertMonitorsSourceUnchanged supplyFixture
+  emitterFixture <- createMonitorsIntentFixture
+    "update-scope-monitors-missing-transfer-emitter" ownerKey.publicKey True
+  submit emitterFixture.admin $ archiveCmd emitterFixture.transferEmitterCid
+  submitMonitorsUpdateMustFail emitterFixture ownerKey.privateKey
+    (UpdateMonitorsArgs MovementScope [])
+  assertMonitorsSourceUnchanged emitterFixture
+
+allScopes : [MonitorScope]
+allScopes =
+  [ MovementScope
+  , SupplyScope
+  , BlocklistScope
+  , PauseScope
+  , KeyRotationScope
+  , MintConfigScope
+  ]

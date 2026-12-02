@@ -1,0 +1,605 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | `SettlementFactory_SettleBatch` orchestration tests.
+module Circle.Stablecoin.Test.Allocation.SettleBatch where
+
+import DA.Assert ((===))
+import DA.List (sort)
+import DA.Optional (isNone)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Allocation.Factory
+import Circle.Stablecoin.Test.Allocation.Common
+import Circle.Stablecoin.Test.Common (submitMustFailWithMessage, usdcMetadata)
+import Circle.Stablecoin.Test.TransferFactory.Common (holdingsChangeEvents)
+import Splice.Api.Token.AllocationInstructionV2 qualified as AllocationInstructionV2
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.TokenStandard.Utils (basicAccount)
+
+setupSettlementFactory :
+  AllocateFixture ->
+  Script
+    ( ContractId AllocationV2.SettlementFactory
+    , Disclosure
+    )
+setupSettlementFactory f = do
+  settlementFactoryCid <- submit f.admin $
+    createCmd CircleStablecoinSettlementFactory with instrumentId = f.instrumentId
+  Some disclosure <- queryDisclosure f.admin settlementFactoryCid
+  pure
+    ( toInterfaceContractId @AllocationV2.SettlementFactory settlementFactoryCid
+    , disclosure
+    )
+
+-- | Create a receiver-side allocation via the factory: `receiver` authorizes
+-- a ReceiverSide leg with no funding needed (`netOutbound = 0`). Paired with
+-- a sender-side allocation, this satisfies the batch's authorization match.
+setupReceiverAllocation :
+  AllocateFixture ->
+  Party ->
+  Party ->
+  Script (ContractId AllocationV2.Allocation)
+setupReceiverAllocation f receiver sender = do
+  let receiverSpec = AllocationV2.AllocationSpecification with
+        admin = f.instrumentId.admin
+        authorizer = basicAccount receiver
+        transferLegSides =
+          [ customLeg "leg-1" AllocationV2.ReceiverSide
+              (basicAccount sender) 10.0 f.instrumentId.id
+          ]
+        settlementDeadline = Some (addRelTime f.now (seconds 60))
+        nextIterationFunding = None
+        committed = False
+        meta = usdcMetadata
+  result <- submit
+    (actAs receiver <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid
+      AllocationInstructionV2.AllocationFactory_Allocate with
+        settlement = usdcSettlement f.executor
+        allocation = receiverSpec
+        requestedAt = f.now
+        inputHoldingCids = []
+        extraArgs
+        actors = [receiver]
+  expectCompleted result
+
+-- | Default TransferLeg for a single-allocation-pair batch — authorizer
+-- sending 10.0 USDC to a fresh receiver, matching both sides' allocations.
+defaultTransferLeg :
+  AllocateFixture -> Party -> AllocationV2.TransferLeg
+defaultTransferLeg f receiver = AllocationV2.TransferLeg with
+  transferLegId = "leg-1"
+  sender = basicAccount f.authorizer
+  receiver = basicAccount receiver
+  amount = 10.0
+  instrumentId = f.instrumentId.id
+  meta = usdcMetadata
+
+-- | Sender-side spec whose otherside points at the given receiver, so the
+-- resulting allocation pairs with a receiver-side allocation from that
+-- party.
+senderSpecFor :
+  AllocateFixture -> Party -> AllocationV2.AllocationSpecification
+senderSpecFor f receiver = (settleSpec f) with
+  transferLegSides = [senderLeg (basicAccount receiver) f.instrumentId.id]
+
+-- | A fully valid two-allocation batch ready for `SettleBatch`: paired
+-- sender + receiver allocations, the settlement factory (interface cid +
+-- disclosure), the single transfer leg linking them, and the two matching
+-- `FinalizedAllocation` values. Negative tests build on top by mutating
+-- exactly one field so the guard under test is the ONLY reason the batch
+-- can be rejected — otherwise `submitMustFail` passes vacuously for a
+-- different downstream reason.
+data SettleBatchFixture = SettleBatchFixture with
+  allocateFixture : AllocateFixture
+  receiver : Party
+  settlementFactoryIfaceCid : ContractId AllocationV2.SettlementFactory
+  settlementFactoryDisclosure : Disclosure
+  senderAllocationCid : ContractId AllocationV2.Allocation
+  receiverAllocationCid : ContractId AllocationV2.Allocation
+  transferLeg : AllocationV2.TransferLeg
+  finalizedSender : AllocationV2.FinalizedAllocation
+  finalizedReceiver : AllocationV2.FinalizedAllocation
+
+setupSettleBatchFixture : Text -> Script SettleBatchFixture
+setupSettleBatchFixture prefix = do
+  allocateFixture <- setupAllocateFixture (prefix <> "-fixture") False
+  receiver <- allocateParty (prefix <> "-receiver")
+  (settlementFactoryIfaceCid, settlementFactoryDisclosure) <-
+    setupSettlementFactory allocateFixture
+  senderAllocationCid <-
+    setupSettleAllocation allocateFixture (senderSpecFor allocateFixture receiver)
+  receiverAllocationCid <-
+    setupReceiverAllocation allocateFixture receiver allocateFixture.authorizer
+  let transferLeg = defaultTransferLeg allocateFixture receiver
+  let finalizedSender = AllocationV2.FinalizedAllocation with
+        allocationCid = senderAllocationCid
+        extraTransferLegSides = []
+        nextIterationFunding = None
+  let finalizedReceiver = AllocationV2.FinalizedAllocation with
+        allocationCid = receiverAllocationCid
+        extraTransferLegSides = []
+        nextIterationFunding = None
+  pure SettleBatchFixture with ..
+
+-- | Happy path: SettleBatch with a paired sender + receiver allocation.
+-- The sender's backing is archived, both allocations are archived, and each
+-- per-allocation result is `Settled` with no next iteration. The receiver
+-- ends up with a freshly-minted 10 USDC holding (this is what PR #58
+-- landed on the per-allocation Settle).
+test_settle_batch_happy_path : Script ()
+test_settle_batch_happy_path = script do
+  f <- setupAllocateFixture "settle-batch-happy" False
+  receiver <- allocateParty "settle-batch-happy-receiver"
+  (settlementFactoryIfaceCid, settlementFactoryDisclosure) <-
+    setupSettlementFactory f
+  senderAllocationCid <-
+    setupSettleAllocation f (senderSpecFor f receiver)
+  receiverAllocationCid <- setupReceiverAllocation f receiver f.authorizer
+
+  result <- submit
+    (actAs f.admin <> actAs f.executor <> disclose settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [defaultTransferLeg f receiver]
+        allocations =
+          [ AllocationV2.FinalizedAllocation with
+              allocationCid = senderAllocationCid
+              extraTransferLegSides = []
+              nextIterationFunding = None
+          , AllocationV2.FinalizedAllocation with
+              allocationCid = receiverAllocationCid
+              extraTransferLegSides = []
+              nextIterationFunding = None
+          ]
+        actors = [f.executor]
+        extraArgs
+
+  -- Each per-allocation result: Settled with no next iteration. The
+  -- receiver's per-allocation result surfaces the freshly-minted holding
+  -- via `authorizerHoldingCids` under the instrument key.
+  case result.allocationSettleResults of
+    [senderResult, receiverResult] -> do
+      case senderResult.output of
+        AllocationV2.AllocationResult_Settled None -> pure ()
+        _ -> abort "expected sender Settled with no next iteration"
+      case receiverResult.output of
+        AllocationV2.AllocationResult_Settled None -> pure ()
+        _ -> abort "expected receiver Settled with no next iteration"
+      -- Sender's allocation had exactly `netOutbound` locked, so no
+      -- Settle-time change is surfaced on that side.
+      TextMap.toList senderResult.authorizerHoldingCids === []
+      -- Receiver had no backing and a positive net credit, so Settle
+      -- created a 10 USDC holding for them.
+      case TextMap.toList receiverResult.authorizerHoldingCids of
+        [(instrId, [_])] -> instrId === f.instrumentId.id
+        _ -> abort "expected receiver's holding surfaced in authorizerHoldingCids"
+    _ -> abort "expected exactly two per-allocation results"
+
+  -- Sender's backing archived.
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  authorizerHoldings === []
+  -- Receiver ends up with the freshly-minted 10 USDC holding.
+  receiverHoldings <- query @CircleStablecoinHolding receiver
+  case receiverHoldings of
+    [(_, h)] -> do
+      isNone h.lock === True
+      h.amount === 10.0
+      h.account === basicAccount receiver
+      h.instrumentId === f.instrumentId
+    _ -> abort "expected exactly one 10 USDC holding for the receiver"
+  -- Both allocations archived.
+  None <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor senderAllocationCid
+  None <-
+    queryInterfaceContractId @AllocationV2.Allocation f.executor receiverAllocationCid
+  pure ()
+
+-- | Actors must set-equal `settlement.executors` — the admin alone is
+-- rejected at the batch level (admin authority propagates internally to the
+-- per-allocation Settle). Built on the happy-path fixture so the ONLY
+-- difference vs. success is `actors`.
+test_settle_batch_rejects_admin_only : Script ()
+test_settle_batch_rejects_admin_only = script do
+  b <- setupSettleBatchFixture "settle-batch-admin-only"
+  let f = b.allocateFixture
+  submitMustFail
+    (actAs f.admin <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [b.transferLeg]
+        allocations = [b.finalizedSender, b.finalizedReceiver]
+        actors = [f.admin]
+        extraArgs
+
+-- | Actors = [executor, extra] is rejected under set-equality — extras
+-- alongside the executors set are not allowed. Built on the happy-path
+-- fixture; only `actors` differs.
+test_settle_batch_rejects_executor_plus_extras : Script ()
+test_settle_batch_rejects_executor_plus_extras = script do
+  b <- setupSettleBatchFixture "settle-batch-executor-extras"
+  extra <- allocateParty "settle-batch-executor-extras-extra"
+  let f = b.allocateFixture
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> actAs extra <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [b.transferLeg]
+        allocations = [b.finalizedSender, b.finalizedReceiver]
+        actors = [f.executor, extra]
+        extraArgs
+
+-- | A transferLeg with no matching allocation authorization → missing
+-- authorizations → reject.
+test_settle_batch_rejects_missing_allocation : Script ()
+test_settle_batch_rejects_missing_allocation = script do
+  f <- setupAllocateFixture "settle-batch-missing-alloc" False
+  (settlementFactoryIfaceCid, settlementFactoryDisclosure) <-
+    setupSettlementFactory f
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> disclose settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [defaultTransferLeg f f.executor]
+        allocations = []
+        actors = [f.executor]
+        extraArgs
+
+-- | An allocation with no corresponding transferLeg → superfluous
+-- authorizations → reject.
+test_settle_batch_rejects_superfluous_allocation : Script ()
+test_settle_batch_rejects_superfluous_allocation = script do
+  f <- setupAllocateFixture "settle-batch-superfluous-alloc" False
+  (settlementFactoryIfaceCid, settlementFactoryDisclosure) <-
+    setupSettlementFactory f
+  allocationIfaceCid <- setupSettleAllocation f (settleSpec f)
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> disclose settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = []
+        allocations =
+          [ AllocationV2.FinalizedAllocation with
+              allocationCid = allocationIfaceCid
+              extraTransferLegSides = []
+              nextIterationFunding = None
+          ]
+        actors = [f.executor]
+        extraArgs
+
+-- | Duplicate `transferLegId`s across the batch's transferLegs are rejected
+-- by Splice's `requireUnique "SettleBatch.transferLegsIds"` guard. Built
+-- on the happy-path fixture with the SAME leg passed twice — required-auth
+-- set (built via `Set.fromList`) still collapses to the two happy-path
+-- tuples, so allocated-vs-required auth still matches; without
+-- `requireUnique`, the batch would settle successfully.
+test_settle_batch_rejects_duplicate_transfer_leg_ids : Script ()
+test_settle_batch_rejects_duplicate_transfer_leg_ids = script do
+  b <- setupSettleBatchFixture "settle-batch-dup-leg-ids"
+  let f = b.allocateFixture
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [b.transferLeg, b.transferLeg]
+        allocations = [b.finalizedSender, b.finalizedReceiver]
+        actors = [f.executor]
+        extraArgs
+
+-- | A non-positive `transferLeg.amount` is rejected by Splice's per-leg
+-- `require' ... isGreaterR ("zero", 0.0)` guard. Mutating just the leg's
+-- amount also breaks the authorization-set match (allocation's
+-- transferLegSide keeps amount = 10.0), so this test pins the specific
+-- guard by matching on Splice's error message.
+test_settle_batch_rejects_non_positive_transfer_leg_amount : Script ()
+test_settle_batch_rejects_non_positive_transfer_leg_amount = script do
+  b <- setupSettleBatchFixture "settle-batch-zero-amount"
+  let f = b.allocateFixture
+  submitMustFailWithMessage "'transferLeg.amount' is not greater than 'zero'"
+    (actAs f.admin <> actAs f.executor <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [b.transferLeg with amount = 0.0]
+        allocations = [b.finalizedSender, b.finalizedReceiver]
+        actors = [f.executor]
+        extraArgs
+
+-- | Two DISTINCT receiver allocations that authorize the same
+-- `(authorizer, transferLegId, side)` tuple yield duplicate allocated
+-- authorizations, rejected by Splice's `requireUnique "transferLegIds of
+-- allocated authorizations"`. Reusing the same cid twice would fail for
+-- the wrong reason (second `exercise` on an already-archived contract),
+-- so this test uses two independently-created allocations.
+test_settle_batch_rejects_duplicate_allocated_authorizations : Script ()
+test_settle_batch_rejects_duplicate_allocated_authorizations = script do
+  b <- setupSettleBatchFixture "settle-batch-dup-auth"
+  let f = b.allocateFixture
+  -- Create a second receiver-side allocation with the SAME authorization
+  -- shape (same authorizer, same transferLegId "leg-1", same
+  -- ReceiverSide). Distinct cid, but duplicate auth tuple.
+  duplicateReceiverAllocationCid <-
+    setupReceiverAllocation f b.receiver f.authorizer
+  let finalizedDuplicateReceiver = AllocationV2.FinalizedAllocation with
+        allocationCid = duplicateReceiverAllocationCid
+        extraTransferLegSides = []
+        nextIterationFunding = None
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [b.transferLeg]
+        allocations =
+          [ b.finalizedSender
+          , b.finalizedReceiver
+          , finalizedDuplicateReceiver
+          ]
+        actors = [f.executor]
+        extraArgs
+
+-- | A non-iterated allocation (`nextIterationFunding = None`) forbids the
+-- batch-level `finalizedAllocation.extraTransferLegSides` from being
+-- non-empty — enforced by Splice's `validateNextIterationArgs`. Mutating
+-- `extraTransferLegSides` on a fixture-happy allocation adds tuples to the
+-- allocated-auth set (superfluous auth would also fire), so pin the guard
+-- by matching its message.
+test_settle_batch_rejects_non_iterated_extra_transfer_leg_sides : Script ()
+test_settle_batch_rejects_non_iterated_extra_transfer_leg_sides = script do
+  b <- setupSettleBatchFixture "settle-batch-non-iter-extra-legs"
+  let f = b.allocateFixture
+  submitMustFailWithMessage
+    "'finalizedAllocation.extraTransferLegSides' is not equal to 'expected value'"
+    (actAs f.admin <> actAs f.executor <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [b.transferLeg]
+        allocations =
+          [ b.finalizedSender with
+              extraTransferLegSides =
+                [ customLeg "leg-2" AllocationV2.SenderSide
+                    (basicAccount b.receiver) 5.0 f.instrumentId.id
+                ]
+          , b.finalizedReceiver
+          ]
+        actors = [f.executor]
+        extraArgs
+
+-- | A `finalizedAllocation.nextIterationFunding = Some _` is forwarded by
+-- Splice's helper directly into `Allocation_Settle.nextIterationFunding`.
+-- For an allocation created without `nextIterationFunding`, our Settle
+-- body rejects rollover args as non-iterated. Iterated allocations
+-- follow a different path (covered separately by the iteration test scripts).
+test_settle_batch_rejects_non_iterated_next_iteration_funding : Script ()
+test_settle_batch_rejects_non_iterated_next_iteration_funding = script do
+  b <- setupSettleBatchFixture "settle-batch-non-iter-funding"
+  let f = b.allocateFixture
+  submitMustFailWithMessage
+    "Allocation_Settle: nextIterationFunding not allowed on non-iterated allocation"
+    (actAs f.admin <> actAs f.executor <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [b.transferLeg]
+        allocations =
+          [ b.finalizedSender with nextIterationFunding = Some TextMap.empty
+          , b.finalizedReceiver
+          ]
+        actors = [f.executor]
+        extraArgs
+
+-- | Per-allocation `settlement` mismatch — the batch's `settlement` must
+-- match every allocation's `settlement`. Splice's
+-- `requireMatchExpected ("allocation.settlement", ..., settlement)` fires.
+-- Built on the happy-path fixture with only `settlement.id` mutated (same
+-- executors so `checkActors` still passes); without the guard, the
+-- per-allocation Settle uses the allocation's own stored settlement, so
+-- the batch would succeed.
+test_settle_batch_rejects_settlement_mismatch : Script ()
+test_settle_batch_rejects_settlement_mismatch = script do
+  b <- setupSettleBatchFixture "settle-batch-settle-mismatch"
+  let f = b.allocateFixture
+  let mismatchedSettlement =
+        (usdcSettlement f.executor) with id = "different-settlement"
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = mismatchedSettlement
+        transferLegs = [b.transferLeg]
+        allocations = [b.finalizedSender, b.finalizedReceiver]
+        actors = [f.executor]
+        extraArgs
+
+-- | A batch routed through *this* factory whose transferLegs reference a
+-- different `instrumentId.id` (same admin) must be rejected upfront by our
+-- per-leg instrument guard. Splice's default helper only checks
+-- `allocation.admin`. Mutating just the leg's `instrumentId` breaks the
+-- allocated-vs-required auth match too (allocation's transferLegSides
+-- carry the original "USDC"), so pin the specific guard message.
+test_settle_batch_rejects_cross_instrument_legs : Script ()
+test_settle_batch_rejects_cross_instrument_legs = script do
+  b <- setupSettleBatchFixture "settle-batch-cross-instrument"
+  let f = b.allocateFixture
+  submitMustFailWithMessage
+    "settle-batch transfer legs must match factory instrument"
+    (actAs f.admin <> actAs f.executor <> disclose b.settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd b.settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [b.transferLeg with instrumentId = "EURC"]
+        allocations = [b.finalizedSender, b.finalizedReceiver]
+        actors = [f.executor]
+        extraArgs
+
+-- | A fully empty batch (`transferLegs = []` and `allocations = []`) passes
+-- Splice's default helper vacuously — uniqueness and authorization-set
+-- comparisons all pass on empty inputs, and it returns
+-- `allocationSettleResults = []`. Our non-empty-legs guard rejects it so an
+-- executor can't record a successful no-op settlement.
+test_settle_batch_rejects_fully_empty_batch : Script ()
+test_settle_batch_rejects_fully_empty_batch = script do
+  f <- setupAllocateFixture "settle-batch-empty" False
+  (settlementFactoryIfaceCid, settlementFactoryDisclosure) <-
+    setupSettlementFactory f
+  submitMustFail
+    (actAs f.admin <> actAs f.executor <> disclose settlementFactoryDisclosure <> disclose f.stateDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = []
+        allocations = []
+        actors = [f.executor]
+        extraArgs
+
+-- | Multi-leg happy path: two transfer legs (10 + 5 USDC) from the same
+-- sender to the same receiver, paired with one sender-side allocation that
+-- authorizes both leg-sender sides (with 15 USDC locked backing) and one
+-- receiver-side allocation that authorizes both leg-receiver sides. Asserts:
+--
+--   * Per-allocation results come back in the order allocations were passed
+--     (sender first, then receiver), both `Settled None`.
+--   * Two `EventLog_HoldingsChange` events fire — one per per-allocation
+--     Settle — and each one references *both* transfer-leg ids.
+--   * Sender's backing (15 USDC) is fully archived.
+--   * Receiver ends up with a single aggregated 15 USDC holding (net-credit
+--     across both legs; `Allocation_Settle` creates at most one output
+--     holding per allocation, not per leg).
+test_settle_batch_multi_leg_happy_path : Script ()
+test_settle_batch_multi_leg_happy_path = script do
+  f <- setupAllocateFixture "settle-batch-multi-leg" False
+  receiver <- allocateParty "settle-batch-multi-leg-receiver"
+  (settlementFactoryIfaceCid, settlementFactoryDisclosure) <-
+    setupSettlementFactory f
+
+  let legA = AllocationV2.TransferLeg with
+        transferLegId = "leg-a"
+        sender = basicAccount f.authorizer
+        receiver = basicAccount receiver
+        amount = 10.0
+        instrumentId = f.instrumentId.id
+        meta = usdcMetadata
+  let legB = legA with transferLegId = "leg-b"; amount = 5.0
+
+  -- Sender allocation: both sender sides authorized, 15 USDC backing locked.
+  let senderSpec = (settleSpec f) with
+        transferLegSides =
+          [ customLeg "leg-a" AllocationV2.SenderSide
+              (basicAccount receiver) 10.0 f.instrumentId.id
+          , customLeg "leg-b" AllocationV2.SenderSide
+              (basicAccount receiver) 5.0 f.instrumentId.id
+          ]
+  senderFundingCid <- createFunding f 15.0
+  senderAllocResult <- submitAllocate f senderSpec [senderFundingCid]
+  senderAllocationCid <- expectCompleted senderAllocResult
+
+  -- Receiver allocation via factory: both receiver sides authorized, no
+  -- backing needed (`netOutbound = 0`).
+  let receiverSpec = AllocationV2.AllocationSpecification with
+        admin = f.instrumentId.admin
+        authorizer = basicAccount receiver
+        transferLegSides =
+          [ customLeg "leg-a" AllocationV2.ReceiverSide
+              (basicAccount f.authorizer) 10.0 f.instrumentId.id
+          , customLeg "leg-b" AllocationV2.ReceiverSide
+              (basicAccount f.authorizer) 5.0 f.instrumentId.id
+          ]
+        settlementDeadline = Some (addRelTime f.now (seconds 60))
+        nextIterationFunding = None
+        committed = False
+        meta = usdcMetadata
+  receiverAllocResult <- submit
+    (actAs receiver <> disclose f.factoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd f.factoryIfaceCid
+      AllocationInstructionV2.AllocationFactory_Allocate with
+        settlement = usdcSettlement f.executor
+        allocation = receiverSpec
+        requestedAt = f.now
+        inputHoldingCids = []
+        extraArgs
+        actors = [receiver]
+  receiverAllocationCid <- expectCompleted receiverAllocResult
+
+  (result, tree) <- submitResultAndTree
+    (actAs f.admin <> actAs f.executor <> disclose settlementFactoryDisclosure <> disclose f.stateDisclosure <> disclose f.emitterDisclosure) $
+    exerciseCmd settlementFactoryIfaceCid
+      AllocationV2.SettlementFactory_SettleBatch with
+        settlement = usdcSettlement f.executor
+        transferLegs = [legA, legB]
+        allocations =
+          [ AllocationV2.FinalizedAllocation with
+              allocationCid = senderAllocationCid
+              extraTransferLegSides = []
+              nextIterationFunding = None
+          , AllocationV2.FinalizedAllocation with
+              allocationCid = receiverAllocationCid
+              extraTransferLegSides = []
+              nextIterationFunding = None
+          ]
+        actors = [f.executor]
+        extraArgs
+
+  -- Per-allocation results preserve the order in which allocations were
+  -- passed: sender first, receiver second.
+  case result.allocationSettleResults of
+    [senderR, receiverR] -> do
+      case senderR.output of
+        AllocationV2.AllocationResult_Settled None -> pure ()
+        _ -> abort "expected sender Settled with no next iteration"
+      case receiverR.output of
+        AllocationV2.AllocationResult_Settled None -> pure ()
+        _ -> abort "expected receiver Settled with no next iteration"
+      -- Sender's allocation had exactly `netOutbound` locked, so no
+      -- Settle-time change.
+      TextMap.toList senderR.authorizerHoldingCids === []
+      -- Receiver's aggregated 15 USDC holding surfaced under the
+      -- instrument key.
+      case TextMap.toList receiverR.authorizerHoldingCids of
+        [(instrId, [_])] -> instrId === f.instrumentId.id
+        _ -> abort "expected receiver's holding surfaced in authorizerHoldingCids"
+    _ -> abort "expected exactly two per-allocation results"
+
+  -- Two events: one per per-allocation Settle. Each event references both
+  -- transfer-leg ids.
+  case holdingsChangeEvents tree of
+    [ev1, ev2] -> do
+      sort (map (.transferLegId) ev1.transferLegSides) === ["leg-a", "leg-b"]
+      sort (map (.transferLegId) ev2.transferLegSides) === ["leg-a", "leg-b"]
+    _ -> abort "expected exactly two holdings-change events"
+
+  -- Sender's 15 USDC backing archived, receiver ends up with one aggregated
+  -- 15 USDC holding.
+  authorizerHoldings <- query @CircleStablecoinHolding f.authorizer
+  authorizerHoldings === []
+  receiverHoldings <- query @CircleStablecoinHolding receiver
+  case receiverHoldings of
+    [(_, h)] -> do
+      isNone h.lock === True
+      h.amount === 15.0
+      h.account === basicAccount receiver
+      h.instrumentId === f.instrumentId
+    _ -> abort "expected exactly one aggregated 15 USDC holding for the receiver"

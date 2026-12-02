@@ -1,0 +1,104 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Direct-settlement helpers shared by `Preapproval_Transfer` and the
+-- transfer factory.
+--
+-- These are plain `Update` functions: they run with whatever authority their
+-- caller has and check only what each one documents. Every caller MUST first
+-- check that the instrument is not paused and validate the transfer
+-- (instrument, positive amount, deadlines, `isValidTransferV2`, basic
+-- accounts), as `dispatchTransfer` and `Preapproval_Transfer` do.
+module Circle.Stablecoin.Transfer.Settlement where
+
+import DA.Action (void)
+import DA.Foldable (mapA_)
+import DA.List (unique)
+import DA.Optional (isNone)
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Instrument.MovementEvents
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (basicAccount, regularAccountOwner)
+
+-- | Fetch and validate a transfer's inputs: non-empty, unique, owned by the
+-- sender's basic account, of `instrumentId`, unlocked, and covering
+-- `transfer.amount`. Returns the concrete ids and their total.
+fetchSenderInputs :
+  HoldingV2.InstrumentId ->
+  TransferInstructionV2.Transfer ->
+  Update ([ContractId CircleStablecoinHolding], Decimal)
+fetchSenderInputs instrumentId transfer = do
+  let sender = regularAccountOwner transfer.sender
+  assertMsg "transfer inputs are required" (not (null transfer.inputHoldingCids))
+  assertMsg "transfer input holdings must be unique"
+    (unique transfer.inputHoldingCids)
+  let inputCids =
+        map (fromInterfaceContractId @CircleStablecoinHolding) transfer.inputHoldingCids
+  inputHoldings <- mapA fetch inputCids
+  assertMsg "transfer input holdings must belong to the sender"
+    (all (\holding -> holding.account == basicAccount sender) inputHoldings)
+  assertMsg "transfer input holdings are for a different instrument"
+    (all (\holding -> holding.instrumentId == instrumentId) inputHoldings)
+  assertMsg "transfer input holdings must be unlocked"
+    (all (\holding -> isNone holding.lock) inputHoldings)
+  let inputAmount = sum (map (.amount) inputHoldings)
+  assertMsg "insufficient input holdings for transfer"
+    (inputAmount >= transfer.amount)
+  pure (inputCids, inputAmount)
+
+-- | Settle a direct transfer: check the blocklist and the sender's inputs,
+-- archive the inputs, create the receiver holding and any sender change, and
+-- log the transfer. The caller's authority must include the admin, the
+-- sender, and the receiver: `Preapproval_Transfer` supplies the receiver's
+-- through the preapproval, a co-signed factory transfer supplies it
+-- directly, and both run under an admin-signed contract.
+executeDirectTransfer :
+  HoldingV2.InstrumentId ->
+  TransferInstructionV2.Transfer ->
+  Update (ContractId CircleStablecoinHolding, [ContractId CircleStablecoinHolding])
+executeDirectTransfer instrumentId transfer = do
+  let sender = regularAccountOwner transfer.sender
+  let receiver = regularAccountOwner transfer.receiver
+  void $ exerciseByKey @CircleStablecoinBlocklist instrumentId
+    CircleStablecoinBlocklist_AssertNotBlocklisted with
+      actor = instrumentId.admin
+      targets = [sender, receiver]
+  (inputCids, inputAmount) <- fetchSenderInputs instrumentId transfer
+  mapA_ archive inputCids
+  receiverHoldingCid <- create CircleStablecoinHolding with
+    instrumentId
+    account = basicAccount receiver
+    amount = transfer.amount
+    lock = None
+  changeCids <- if inputAmount > transfer.amount
+    then do
+      changeCid <- create CircleStablecoinHolding with
+        instrumentId
+        account = basicAccount sender
+        amount = inputAmount - transfer.amount
+        lock = None
+      pure [changeCid]
+    else pure []
+  movementEmitter <- fetchMovementEmitter instrumentId
+  logTransfer
+    movementEmitter
+    transfer
+    (map (toInterfaceContractId @HoldingV2.Holding) changeCids)
+    [toInterfaceContractId receiverHoldingCid]
+  pure (receiverHoldingCid, changeCids)

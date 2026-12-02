@@ -1,0 +1,439 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Instrument-generic CIP-0112 transfer-factory surface.
+module Circle.Stablecoin.Transfer.Factory where
+
+import DA.Action (void)
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Foldable (mapA_)
+import DA.List (unique)
+import DA.Optional (isNone)
+import DA.Set (Set)
+import DA.Set qualified as Set
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Instrument.MinterState
+import Circle.Stablecoin.Instrument.MovementEvents
+import Circle.Stablecoin.Holding.Preapproval
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Instrument.TotalSupply
+import Circle.Stablecoin.Transfer.Instruction
+import Circle.Stablecoin.Transfer.Settlement
+import Circle.Api.Stablecoin.TokenSplitV1 qualified as TokenSplitV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.Api.Token.TransferInstructionV1 qualified as TransferInstructionV1
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (
+    accountParties,
+    basicAccount,
+    burnAccount,
+    checkActors,
+    ensureBasicAccount,
+    isValidTransferV2,
+    mintAccount,
+    publicFetchDefaultImpl,
+    regularAccountOwner,
+    transferAcceptanceTxHistoryV1ToMeta,
+    transferFactoryV1_transferDefaultImplUsingV2,
+  )
+
+-- | Keyed V2 transfer factory scoped by its instrument identifier.
+--
+-- Shared checks run first, then mint, burn, or regular transfer. Regular
+-- transfer requires basic accounts and settles in one step when the receiver
+-- has preapproved or when actors include the receiver. Otherwise inputs are
+-- locked into a pending TransferInstruction.
+template CircleStablecoinTransferFactory
+  with
+    instrumentId : HoldingV2.InstrumentId
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    interface instance TransferInstructionV2.TransferFactory for CircleStablecoinTransferFactory where
+      view = TransferInstructionV2.TransferFactoryView with
+        admin = instrumentId.admin
+        meta = emptyMetadata
+
+      transferFactory_transferImpl _self arg =
+        dispatchTransfer instrumentId arg
+
+      transferFactory_publicFetchImpl =
+        publicFetchDefaultImpl this
+
+      transferFactory_transferExtraObservers _arg = []
+
+    -- | v1 interface facet. Delegates to Splice's
+    -- `transferFactoryV1_transferDefaultImplUsingV2`, which validates
+    -- `expectedAdmin`, upcasts the v1 transfer to v2 (basic-account
+    -- wrapping preserved via metadata roundtrip), and routes through our
+    -- own v2 interface impl.
+    interface instance TransferInstructionV1.TransferFactory for CircleStablecoinTransferFactory where
+      view = TransferInstructionV1.TransferFactoryView with
+        admin = instrumentId.admin
+        meta = emptyMetadata
+
+      transferFactory_transferImpl =
+        transferFactoryV1_transferDefaultImplUsingV2
+          (toInterface @TransferInstructionV2.TransferFactory this)
+
+      transferFactory_publicFetchImpl _self arg = do
+        assertMsg "expectedAdmin does not match factory admin"
+          (arg.expectedAdmin == instrumentId.admin)
+        pure TransferInstructionV1.TransferFactoryView with
+          admin = instrumentId.admin
+          meta = emptyMetadata
+
+    -- | Public N-way split surface. The choice and its argument shape live in
+    -- `circle-api-stablecoin-token-split-v1` so integrators link against a
+    -- stable interface id rather than this template.
+    --
+    -- All inputs must belong to the same basic account and same instrument.
+    -- All outputs are unlocked and land on that same account.
+    --
+    -- `actors` must be exactly the account owner. Holdings are restricted to
+    -- basic accounts, which carry no provider.
+    interface instance TokenSplitV1.TokenSplitFactory for CircleStablecoinTransferFactory where
+      view = TokenSplitV1.TokenSplitFactoryView with
+        admin = instrumentId.admin
+        instrumentId
+        meta = emptyMetadata
+
+      tokenSplitFactory_splitExtraObservers _arg = []
+
+      tokenSplitFactory_publicFetchImpl =
+        publicFetchDefaultImpl this
+
+      tokenSplitFactory_splitImpl _self arg = do
+        let TokenSplitV1.TokenSplitFactory_Split{holdingCids, amounts, actors, extraArgs} = arg
+        assertMsg "split instrument does not match factory"
+          (arg.instrumentId == instrumentId)
+        assertMsg "split requires at least one input holding"
+          (not (null holdingCids))
+        assertMsg "split input holdings must be unique"
+          (unique holdingCids)
+        assertMsg "split requires at least one output amount"
+          (not (null amounts))
+        let concreteCids =
+              map (fromInterfaceContractId @CircleStablecoinHolding) holdingCids
+        inputHoldings <- mapA fetch concreteCids
+        firstHolding <- case inputHoldings of
+          (h :: _) -> pure h
+          [] -> abort "unreachable: null check above"
+        let sharedAccount = firstHolding.account
+            owner = regularAccountOwner sharedAccount
+        checkActors actors [[owner]]
+        (_, state) <- fetchByKey @CircleStablecoinState instrumentId
+        assertMsg "instrument is paused" (not state.paused)
+        void $ exerciseByKey @CircleStablecoinBlocklist instrumentId
+          CircleStablecoinBlocklist_AssertNotBlocklisted with
+            actor = instrumentId.admin
+            targets = [owner]
+        assertMsg "split input holdings must share one account"
+          (all (\h -> h.account == sharedAccount) inputHoldings)
+        assertMsg "split input holdings must match the factory instrument"
+          (all (\h -> h.instrumentId == instrumentId) inputHoldings)
+        assertMsg "split input holdings must be unlocked"
+          (all (\h -> isNone h.lock) inputHoldings)
+        assertMsg "split amounts must all be positive"
+          (all (> 0.0) amounts)
+        let inputTotal = sum (map (.amount) inputHoldings)
+        assertMsg "split amounts must sum to the total of the input holdings"
+          (sum amounts == inputTotal)
+        mapA_ archive concreteCids
+        outputCids <- mapA
+          (\amt -> create CircleStablecoinHolding with
+            instrumentId
+            account = sharedAccount
+            amount = amt
+            lock = None)
+          amounts
+        movementEmitter <- fetchMovementEmitter instrumentId
+        let outputIfaceCids =
+              map (toInterfaceContractId @HoldingV2.Holding) outputCids
+        logHoldingsChange movementEmitter
+          sharedAccount holdingCids [] outputIfaceCids extraArgs
+        pure TokenSplitV1.TokenSplitFactory_SplitResult with
+          outputHoldingCids = outputIfaceCids
+          meta = emptyMetadata
+
+-- | Shared CIP-0112 checks, then mint / burn / regular dispatch.
+dispatchTransfer :
+  HoldingV2.InstrumentId ->
+  TransferInstructionV2.TransferFactory_Transfer ->
+  Update TransferInstructionV2.TransferInstructionResult
+dispatchTransfer instrumentId arg = do
+  let transfer = arg.transfer
+  assertMsg "cannot mix mint and burn accounts in one transfer"
+    (not (transfer.sender == mintAccount && transfer.receiver == burnAccount))
+  assertMsg "transfer instrument does not match factory"
+    (transfer.instrumentId == instrumentId)
+  assertMsg "transfer amount must be positive" (transfer.amount > 0.0)
+  assertDeadlineExceeded "transfer.requestedAt" transfer.requestedAt
+  assertWithinDeadline "transfer.executeBefore" transfer.executeBefore
+  assertMsg "transfer is invalid" (isValidTransferV2 transfer)
+  -- The admin cannot own a holding, so reject up front rather than lock the
+  -- sender's inputs into an instruction that can never be accepted.
+  assertMsg "transfer receiver cannot be the instrument admin"
+    (transfer.receiver.owner /= Some instrumentId.admin)
+  (_, state) <- fetchByKey @CircleStablecoinState instrumentId
+  assertMsg "instrument is paused" (not state.paused)
+
+  if transfer.sender == mintAccount then
+    mint instrumentId state.enabledMinters arg transfer
+  else if transfer.receiver == burnAccount then
+    burn instrumentId state.enabledMinters arg transfer
+  else do
+    ensureBasicAccount "sender" transfer.sender
+    ensureBasicAccount "receiver" transfer.receiver
+    transferRegular instrumentId arg transfer
+
+-- | Debit minter allowance, increment supply, and mint through the
+-- receiver's preapproval.
+--
+-- The sender must be in `CircleStablecoinState.enabledMinters`; the allowance
+-- is a separate check, so a minter drained to zero is still a minter.
+--
+-- The accounting runs here, beside `Preapproval_Mint` rather than inside it,
+-- so the receiver, who witnesses that exercise, sees neither the minter's
+-- allowance nor the total supply. `Preapproval_Mint` checks the blocklist for
+-- the minter and recipient, creates the holding, and logs the mint event.
+mint :
+  HoldingV2.InstrumentId ->
+  Set Party ->
+  TransferInstructionV2.TransferFactory_Transfer ->
+  TransferInstructionV2.Transfer ->
+  Update TransferInstructionV2.TransferInstructionResult
+mint instrumentId enabledMinters arg transfer = do
+  assertMsg "mint transfer must not consume holdings"
+    (null transfer.inputHoldingCids)
+  minter <- case arg.actors of
+    [actor] -> pure actor
+    _ -> abort "mint transfer requires exactly one minter actor"
+  recipient <- case transfer.receiver.owner of
+    Some party -> pure party
+    None -> abort "mint transfer receiver must be a party account"
+  assertMsg "mint transfer receiver must be a basic party account"
+    (transfer.receiver == basicAccount recipient)
+
+  assertMsg "mint sender is not a registered minter"
+    (Set.member minter enabledMinters)
+  (minterStateCid, minterState) <-
+    fetchByKey @CircleStablecoinMinterState (instrumentId, minter)
+  assertMsg "insufficient minter allowance"
+    (minterState.allowance >= transfer.amount)
+  (preapprovalCid, _) <-
+    fetchByKey @CircleStablecoinHoldingPreapproval (instrumentId, recipient)
+
+  void $ exercise minterStateCid MinterState_DecrementAllowance with
+    delta = transfer.amount
+  void $ exerciseByKey @CircleStablecoinTotalSupply
+    instrumentId
+    TotalSupply_Increment with delta = transfer.amount
+  mintResult <- exercise preapprovalCid Preapproval_Mint with
+    minter
+    transfer
+    extraArgs = arg.extraArgs
+  pure (completedResult transfer mintResult.holdingCid [])
+
+-- | Archive sender UTXOs, decrement supply, and optionally return change.
+burn :
+  HoldingV2.InstrumentId ->
+  Set Party ->
+  TransferInstructionV2.TransferFactory_Transfer ->
+  TransferInstructionV2.Transfer ->
+  Update TransferInstructionV2.TransferInstructionResult
+burn instrumentId enabledMinters arg transfer = do
+  sender <- case transfer.sender.owner of
+    Some party -> pure party
+    None -> abort "burn sender must be a regular account"
+  assertMsg "burn sender must use a basic account"
+    (transfer.sender == basicAccount sender)
+  assertMsg "burn must be authorized by its sender"
+    (arg.actors == [sender])
+  void $ exerciseByKey @CircleStablecoinBlocklist instrumentId
+    CircleStablecoinBlocklist_AssertNotBlocklisted with
+      actor = instrumentId.admin
+      targets = [sender]
+  assertMsg "burn sender is not a registered minter"
+    (Set.member sender enabledMinters)
+  -- Burn ignores the allowance, but the minter state must still be there.
+  -- An enabled minter without one means the two halves have been separated
+  -- outside the intent flow; abort rather than let the burn through.
+  void $ fetchByKey @CircleStablecoinMinterState (instrumentId, sender)
+
+  assertMsg "burn input holdings are required"
+    (not (null transfer.inputHoldingCids))
+  assertMsg "burn input holdings must be unique"
+    (unique transfer.inputHoldingCids)
+
+  inputHoldings <- mapA (fetch . fromInterfaceContractId @CircleStablecoinHolding)
+    transfer.inputHoldingCids
+  assertMsg "burn input holdings must belong to the sender"
+    (all (\holding -> holding.account == basicAccount sender) inputHoldings)
+  assertMsg "burn input holdings are for a different instrument"
+    (all (\holding -> holding.instrumentId == instrumentId) inputHoldings)
+  assertMsg "burn input holdings must be unlocked"
+    (all (\holding -> isNone holding.lock) inputHoldings)
+  let inputAmount = sum (map (.amount) inputHoldings)
+  assertMsg "insufficient input holdings for burn"
+    (inputAmount >= transfer.amount)
+
+  movementEmitter <- fetchMovementEmitter instrumentId
+
+  mapA_ (archive . fromInterfaceContractId @CircleStablecoinHolding)
+    transfer.inputHoldingCids
+  changeCids <- if inputAmount > transfer.amount
+    then do
+      changeCid <- create CircleStablecoinHolding with
+        instrumentId
+        account = basicAccount sender
+        amount = inputAmount - transfer.amount
+        lock = None
+      pure [changeCid]
+    else pure []
+  void $ exerciseByKey @CircleStablecoinTotalSupply
+    instrumentId
+    TotalSupply_Decrement with delta = transfer.amount
+  let senderChangeCids =
+        map (toInterfaceContractId @HoldingV2.Holding) changeCids
+  logBurn
+    movementEmitter
+    transfer.sender
+    transfer.amount
+    transfer.meta
+    transfer.inputHoldingCids
+    senderChangeCids
+  pure TransferInstructionV2.TransferInstructionResult with
+    output = TransferInstructionV2.TransferInstructionResult_Completed with
+      receiverHoldingCids = []
+    senderChangeCids
+    meta = transferAcceptanceTxHistoryV1ToMeta transfer emptyMetadata
+
+-- | Regular sender-to-receiver transfer. Settles directly through the
+-- receiver's preapproval when one exists, or in this body when the receiver
+-- co-signs; otherwise validates the inputs and locks them into a pending
+-- TransferInstruction.
+transferRegular :
+  HoldingV2.InstrumentId ->
+  TransferInstructionV2.TransferFactory_Transfer ->
+  TransferInstructionV2.Transfer ->
+  Update TransferInstructionV2.TransferInstructionResult
+transferRegular instrumentId arg transfer = do
+  let sender = regularAccountOwner transfer.sender
+  let receiver = regularAccountOwner transfer.receiver
+  checkActors arg.actors [[sender], [sender, receiver]]
+  preapprovalCid <-
+    lookupByKey @CircleStablecoinHoldingPreapproval (instrumentId, receiver)
+  case preapprovalCid of
+    Some cid -> do
+      preapprovalResult <- exercise cid Preapproval_Transfer with
+        transfer
+        extraArgs = arg.extraArgs
+      pure (completedResult transfer
+        preapprovalResult.holdingCid preapprovalResult.senderChangeCids)
+    None
+      | receiver `elem` arg.actors -> do
+        (receiverHoldingCid, changeCids) <- executeDirectTransfer instrumentId transfer
+        pure (completedResult transfer receiverHoldingCid changeCids)
+      | otherwise -> do
+        void $ exerciseByKey @CircleStablecoinBlocklist instrumentId
+          CircleStablecoinBlocklist_AssertNotBlocklisted with
+            actor = instrumentId.admin
+            targets = [sender, receiver]
+        settleTwoStep instrumentId transfer
+
+-- | Completed one-step result: the receiver holding plus any sender change.
+completedResult :
+  TransferInstructionV2.Transfer ->
+  ContractId CircleStablecoinHolding ->
+  [ContractId CircleStablecoinHolding] ->
+  TransferInstructionV2.TransferInstructionResult
+completedResult transfer receiverHoldingCid changeCids =
+  TransferInstructionV2.TransferInstructionResult with
+    output = TransferInstructionV2.TransferInstructionResult_Completed with
+      receiverHoldingCids = [toInterfaceContractId receiverHoldingCid]
+    senderChangeCids = map (toInterfaceContractId @HoldingV2.Holding) changeCids
+    meta = transferAcceptanceTxHistoryV1ToMeta transfer emptyMetadata
+
+-- | Lock the sender inputs against a TransferInstruction and return Pending.
+--
+-- Aggregates all inputs, archives them, creates a single locked holding
+-- sized to exactly `transfer.amount`, and returns any remainder as an
+-- unlocked change holding on the Pending result. The instruction stores
+-- the single locked cid.
+settleTwoStep :
+  HoldingV2.InstrumentId ->
+  TransferInstructionV2.Transfer ->
+  Update TransferInstructionV2.TransferInstructionResult
+settleTwoStep instrumentId transfer = do
+  (lockedCid, changeCids) <- debitAndLock instrumentId transfer
+  movementEmitter <- fetchMovementEmitter instrumentId
+  let lockedIfaceCid = toInterfaceContractId @HoldingV2.Holding lockedCid
+      changeIfaceCids = map (toInterfaceContractId @HoldingV2.Holding) changeCids
+  logMergeSplit
+    movementEmitter
+    transfer.sender
+    transfer.inputHoldingCids
+    (transferLockReason transfer.receiver)
+    (lockedIfaceCid :: changeIfaceCids)
+  let lockedTransfer = transfer with inputHoldingCids = [lockedIfaceCid]
+  instructionCid <- create CircleStablecoinTransferInstruction with
+    instrumentId
+    transfer = lockedTransfer
+    inputHoldingCids = [lockedCid]
+    meta = transfer.meta
+  pure TransferInstructionV2.TransferInstructionResult with
+    output = TransferInstructionV2.TransferInstructionResult_Pending with
+      transferInstructionCid = toInterfaceContractId instructionCid
+    senderChangeCids = changeIfaceCids
+    meta = transfer.meta
+
+-- | Validate the sender's inputs with `fetchSenderInputs`, archive them, and
+-- produce:
+--
+--   * a single locked holding sized to exactly `transfer.amount`
+--   * an optional unlocked change holding for the remainder
+debitAndLock :
+  HoldingV2.InstrumentId ->
+  TransferInstructionV2.Transfer ->
+  Update (ContractId CircleStablecoinHolding, [ContractId CircleStablecoinHolding])
+debitAndLock instrumentId transfer = do
+  (inputCids, totalBalance) <- fetchSenderInputs instrumentId transfer
+  mapA_ archive inputCids
+  lockedCid <- create CircleStablecoinHolding with
+    instrumentId
+    account = transfer.sender
+    amount = transfer.amount
+    lock = Some HoldingV2.Lock with
+      holders = instrumentId.admin :: accountParties instrumentId.admin transfer.sender
+      expiresAt = Some transfer.executeBefore
+      expiresAfter = None
+      context = Some (transferLockContext transfer.receiver)
+  changeCids <- if totalBalance > transfer.amount then do
+    changeCid <- create CircleStablecoinHolding with
+      instrumentId
+      account = transfer.sender
+      amount = totalBalance - transfer.amount
+      lock = None
+    pure [changeCid]
+  else pure []
+  pure (lockedCid, changeCids)

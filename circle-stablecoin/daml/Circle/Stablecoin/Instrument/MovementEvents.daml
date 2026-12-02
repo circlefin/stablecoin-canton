@@ -1,0 +1,237 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | CIP-0112 holdings-change logging with Movement-scope delivery.
+--
+-- Mirrors the upstream `Splice.TokenStandard.Utils` log helpers (leg ids,
+-- sides, reasons, and the skip rule for empty or special-account changes)
+-- but takes the instrument's emitter and sets each event's admin and choice
+-- observers from it, adding the carrier's admin and movement monitors. Every
+-- production holdings change is logged through this module.
+module Circle.Stablecoin.Instrument.MovementEvents (
+    MovementEmitter,
+    fetchMovementEmitter,
+    movementObservers,
+    logHoldingsChange,
+    logMint,
+    logBurn,
+    logTransfer,
+    logMergeSplit,
+    transferLockContext,
+    transferLockReason,
+    transferRejectReason,
+    transferWithdrawReason,
+    allocationCancelReason,
+    allocationExpiredCancelReason,
+    allocationWithdrawReason,
+  ) where
+
+import DA.List (dedup)
+import DA.TextMap qualified as TextMap
+
+import Circle.Stablecoin.Instrument.TransferEventEmitter
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (ExtraArgs(..), Metadata(..), emptyChoiceContext, emptyMetadata)
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (
+    accountParties,
+    burnAccount,
+    mintAccount,
+    reasonToMeta,
+    regularAccountOwner,
+  )
+import Splice.TokenStandard.Utils qualified as Utils
+
+-- | The instrument's event log together with its current monitor lists.
+type MovementEmitter =
+  (ContractId TransferEventsV2.EventLog, CircleStablecoinTransferEventEmitter)
+
+-- | Resolve the instrument's keyed holdings-change carrier.
+fetchMovementEmitter : HoldingV2.InstrumentId -> Update MovementEmitter
+fetchMovementEmitter instrumentId = do
+  (cid, emitter) <- fetchByKey @CircleStablecoinTransferEventEmitter instrumentId
+  pure (toInterfaceContractId cid, emitter)
+
+-- | Account parties plus every movement monitor, without duplicates.
+movementObservers : CircleStablecoinTransferEventEmitter -> HoldingV2.Account -> [Party]
+movementObservers emitter account =
+  dedup
+    (accountParties emitter.instrumentId.admin account
+      ++ emitter.movementMonitors)
+
+-- | Log a holdings change on `account`. The admin is the emitter's instrument
+-- admin and the observers are `movementObservers` for `account`.
+logHoldingsChange :
+  MovementEmitter ->
+  HoldingV2.Account ->
+  [ContractId HoldingV2.Holding] ->
+  [TransferEventsV2.TransferLegSide] ->
+  [ContractId HoldingV2.Holding] ->
+  ExtraArgs ->
+  Update ()
+logHoldingsChange (eventLogCid, emitter) account inputHoldingCids transferLegSides
+    outputHoldingCids extraArgs =
+  Utils.logHoldingsChange eventLogCid TransferEventsV2.EventLog_HoldingsChange with
+    admin = emitter.instrumentId.admin
+    account
+    inputHoldingCids
+    transferLegSides
+    outputHoldingCids
+    observers = movementObservers emitter account
+    extraArgs
+
+emptyExtraArgs : ExtraArgs
+emptyExtraArgs = ExtraArgs with meta = emptyMetadata; context = emptyChoiceContext
+
+-- | Metadata key naming the party that co-authorized the mint. On the
+-- transfer-factory path that party is a registered minter whose allowance was
+-- drawn down; on a direct `Preapproval_Mint` it is a registered minter whose
+-- allowance is untouched.
+minterMetaKey : Text
+minterMetaKey = "circle.com/minter"
+
+-- | Metadata naming `minter`, for the event `extraArgs`.
+minterToMeta : Party -> Metadata
+minterToMeta minter = Metadata with
+  values = TextMap.fromList [(minterMetaKey, partyToText minter)]
+
+-- | Log a mint by `minter` into `receiver`. The leg's `otherside` is the
+-- standard's mint account, which names no party, so the minter is carried
+-- in the event metadata.
+logMint :
+  MovementEmitter -> Party -> HoldingV2.Account -> Decimal -> Metadata ->
+  [ContractId HoldingV2.Holding] -> Update ()
+logMint movementEmitter minter receiver amount meta outputHoldingCids = do
+  let leg = TransferEventsV2.TransferLegSide with
+        transferLegId = "mint"
+        side = TransferEventsV2.ReceiverSide
+        otherside = mintAccount
+        instrumentId = (snd movementEmitter).instrumentId.id
+        amount
+        meta
+  logHoldingsChange movementEmitter receiver [] [leg] outputHoldingCids
+    ExtraArgs with
+      context = emptyChoiceContext
+      meta = minterToMeta minter
+
+-- | Log a burn out of `sender`. `outputHoldingCids` carries any change
+-- holding created when the inputs oversupply the burn amount — the change
+-- MUST appear in the event per CIP-0112, else downstream monitors see the
+-- input consumed but no residual to the sender.
+logBurn :
+  MovementEmitter -> HoldingV2.Account -> Decimal -> Metadata ->
+  [ContractId HoldingV2.Holding] ->
+  [ContractId HoldingV2.Holding] ->
+  Update ()
+logBurn movementEmitter sender amount meta inputHoldingCids outputHoldingCids = do
+  let leg = TransferEventsV2.TransferLegSide with
+        transferLegId = "burn"
+        side = TransferEventsV2.SenderSide
+        otherside = burnAccount
+        instrumentId = (snd movementEmitter).instrumentId.id
+        amount
+        meta
+  logHoldingsChange movementEmitter sender inputHoldingCids [leg]
+    outputHoldingCids emptyExtraArgs
+
+-- | Log the execution of a single-leg transfer.
+logTransfer :
+  MovementEmitter ->
+  TransferInstructionV2.Transfer ->
+  [ContractId HoldingV2.Holding] ->
+  [ContractId HoldingV2.Holding] ->
+  Update ()
+logTransfer movementEmitter transfer senderOutputHoldingCids receiverOutputHoldingCids = do
+  let leg side otherside = TransferEventsV2.TransferLegSide with
+        transferLegId = ""
+        side
+        otherside
+        instrumentId = transfer.instrumentId.id
+        amount = transfer.amount
+        meta = transfer.meta
+      transferIn = leg TransferEventsV2.ReceiverSide transfer.sender
+      transferOut = leg TransferEventsV2.SenderSide transfer.receiver
+  if transfer.sender == transfer.receiver
+    then
+      logHoldingsChange movementEmitter transfer.sender transfer.inputHoldingCids
+        [transferOut, transferIn]
+        (senderOutputHoldingCids ++ receiverOutputHoldingCids)
+        emptyExtraArgs
+    else do
+      logHoldingsChange movementEmitter transfer.sender transfer.inputHoldingCids
+        [transferOut] senderOutputHoldingCids emptyExtraArgs
+      logHoldingsChange movementEmitter transfer.receiver []
+        [transferIn] receiverOutputHoldingCids emptyExtraArgs
+
+-- Reasons for the holding changes that lock and unlock a sender's funds.
+--
+-- Defined together so a lock and the unlock that reverses it cannot drift
+-- into describing the same thing. Wallets, indexers and monitors see holding
+-- changes only through these events, so an unlock that reuses the lock's
+-- wording reads as a completed transfer. Each is written so that matching on
+-- the lock's text cannot match an unlock.
+
+-- | Locking a sender's holding for a two-step transfer.
+transferLockReason : HoldingV2.Account -> Text
+transferLockReason receiver =
+  "lock for transfer to " <> show (regularAccountOwner receiver)
+
+-- | Returning that holding because the receiver declined.
+transferRejectReason : HoldingV2.Account -> Text
+transferRejectReason receiver =
+  "unlocked after transfer to "
+    <> show (regularAccountOwner receiver)
+    <> " was rejected"
+
+-- | Returning that holding because the sender took the transfer back.
+transferWithdrawReason : HoldingV2.Account -> Text
+transferWithdrawReason receiver =
+  "unlocked after transfer to "
+    <> show (regularAccountOwner receiver)
+    <> " was withdrawn"
+
+-- | Returning an allocation's backing to its authorizer, by executor
+-- cancellation.
+allocationCancelReason : Text
+allocationCancelReason = "allocation cancelled"
+
+-- | Returning it by admin cancellation, which is reachable only once the
+-- allocation has expired. Also the `AllocationResult` meta for that path, so
+-- the event and the result carry one string rather than two spellings.
+allocationExpiredCancelReason : Text
+allocationExpiredCancelReason = "cancelled expired allocation"
+
+-- | Returning an allocation's backing to its authorizer, by the authorizer.
+allocationWithdrawReason : Text
+allocationWithdrawReason = "allocation withdrawn"
+
+-- | Wallet-readable lock description for the locked holding's own
+-- `Lock.context`: receiver party, not full Account syntax. Not an event
+-- reason -- `transferLockReason` names the act of locking for the event log.
+transferLockContext : HoldingV2.Account -> Text
+transferLockContext receiver =
+  "transfer to " <> show (regularAccountOwner receiver)
+
+-- | Log an account-local holding change not associated with a transfer.
+logMergeSplit :
+  MovementEmitter -> HoldingV2.Account -> [ContractId HoldingV2.Holding] ->
+  Text -> [ContractId HoldingV2.Holding] -> Update ()
+logMergeSplit movementEmitter account inputHoldingCids reason outputHoldingCids =
+  logHoldingsChange movementEmitter account inputHoldingCids [] outputHoldingCids
+    ExtraArgs with
+      context = emptyChoiceContext
+      meta = reasonToMeta reason emptyMetadata

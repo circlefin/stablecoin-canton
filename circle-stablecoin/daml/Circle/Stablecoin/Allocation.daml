@@ -1,0 +1,477 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Funded CIP-0112 allocation with locked authorizer backing.
+module Circle.Stablecoin.Allocation where
+
+import DA.Action (unless, void, when)
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Foldable (mapA_)
+import DA.List (dedup)
+import DA.Optional (fromOptional, isNone, isSome, whenSome)
+import DA.Set qualified as Set
+import DA.Time (RelTime, addRelTime, days, subTime)
+import DA.TextMap qualified as TextMap
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Instrument.MovementEvents
+import Circle.Stablecoin.State
+import Splice.Api.Token.AllocationV2 qualified as AllocationV2
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (Metadata)
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.TokenStandard.Utils
+  ( allocationSettlementTxHistoryV1ToMeta
+  , allocationV2_availableActionsDefault
+  , basicAccount
+  , checkActors
+  , ensureWithdrawIsAllowed
+  , isBasicAccount
+  , isValidAllocationSpecificationV2
+  , isValidSettlementInfoV2
+  , maxTime
+  , netAllocationCreditAmounts
+  , reasonToMeta
+  , regularAccountOwner
+  , v1HistoryTagAsUnlockV1
+  , validateNextIterationArgs
+  )
+
+-- | Maximum time-to-live per allocation iteration. Matches Amulet's
+-- `AmuletConfig.tokenStandardMaxTTL` default of 90 days
+-- (`AmuletAllocationV2.daml`) so wallets, executors, and TM tools built
+-- against Amulet see consistent expiry cadence. Gates admin cancel and
+-- the executor's Settle grace window: for a non-iterated allocation with
+-- a long `settlementDeadline`, admin can Cancel after the initial 90d
+-- expiresAt has passed, and Settle refresh works within one further TTL.
+-- TODO: currently single-instrument for the whole package. If per-instrument
+-- tuning is needed, this can be made configurable via an SCU-compatible
+-- upgrade (add an Optional field on `CircleStablecoinState`, fall back to
+-- this default when absent).
+allocationIterationMaxTtl : RelTime
+allocationIterationMaxTtl = days 90
+
+-- | Bump `oldExpiresAt` by `allocationIterationMaxTtl`, saturating at
+-- `maxTime` before the deadline cap so long-running arrangements don't
+-- overflow. Then cap at `settlementDeadline` if set. Used on initial
+-- promote (with `oldExpiresAt = the caller's requestedAt`) and on Settle
+-- rollover (with `oldExpiresAt = the archived allocation's expiresAt`).
+computeAllocationExpiryInternal :
+  Time -> Optional Time -> Time
+computeAllocationExpiryInternal oldExpiresAt settlementDeadline =
+  let candidateExpiresAt
+        | maxTime `subTime` oldExpiresAt <= allocationIterationMaxTtl = maxTime
+        | otherwise = addRelTime oldExpiresAt allocationIterationMaxTtl
+  in optional candidateExpiresAt (min candidateExpiresAt) settlementDeadline
+
+-- | `computeAllocationExpiryInternal` plus the guard that the result is
+-- still in the future. `label` names the field in the failure message:
+-- `allocation.expiresAt` on promote, `allocation.refreshedExpiresAt` on
+-- Settle rollover.
+computeAllocationExpiry :
+  Text -> Time -> Optional Time -> Update Time
+computeAllocationExpiry label oldExpiresAt settlementDeadline = do
+  let expiresAt = computeAllocationExpiryInternal oldExpiresAt settlementDeadline
+  assertWithinDeadline label expiresAt
+  pure expiresAt
+
+-- | Look up the next-iteration funding amount for our instrument. Returns
+-- 0 when the map is `None`, empty, or missing our key. The key-match
+-- invariant is enforced by `isValidAllocationSpecificationV2` — at
+-- Allocate on `arg.allocation.nextIterationFunding` via the factory, at
+-- Settle on the recreated allocation's ensure clause — so callers don't
+-- need to defend against foreign-key entries here.
+nextIterationFundingAmount :
+  HoldingV2.InstrumentId ->
+  Optional (TextMap.TextMap Decimal) ->
+  Decimal
+nextIterationFundingAmount instrumentId =
+  fromOptional 0.0 . (>>= TextMap.lookup instrumentId.id)
+
+-- | Convert an `AllocationV2.TransferLegSide` to the `TransferEventsV2`
+-- shape used in event payloads. Same fields; only the `side` variant
+-- lives in different modules.
+allocationLegToEventLeg :
+  AllocationV2.TransferLegSide -> TransferEventsV2.TransferLegSide
+allocationLegToEventLeg leg = TransferEventsV2.TransferLegSide with
+  transferLegId = leg.transferLegId
+  side = case leg.side of
+    AllocationV2.SenderSide -> TransferEventsV2.SenderSide
+    AllocationV2.ReceiverSide -> TransferEventsV2.ReceiverSide
+  otherside = leg.otherside
+  amount = leg.amount
+  instrumentId = leg.instrumentId
+  meta = leg.meta
+
+-- | Funded allocation created per settlement.
+--
+-- Only basic accounts are supported currently.
+template CircleStablecoinAllocation
+  with
+    instrumentId : HoldingV2.InstrumentId
+    settlement : AllocationV2.SettlementInfo
+    allocation : AllocationV2.AllocationSpecification
+    holdingCids : [ContractId CircleStablecoinHolding]
+    createdAt : Time
+    numIterations : Int
+    -- Lineage pointer set on ExecuteTransfer recreation and iteration
+    -- rollover so wallets can correlate the recreated allocation with
+    -- the consumed one across the whole chain.
+    originalAllocationCid : Optional (ContractId AllocationV2.Allocation)
+    -- | Per-iteration expiry. Distinct from `settlement.settlementDeadline`:
+    -- the deadline caps the entire allocation chain, while `expiresAt`
+    -- caps a single iteration and gets refreshed on rollover via
+    -- `computeAllocationExpiry`. The CIP-0112 view widens it to `Optional`.
+    expiresAt : Time
+    meta : Metadata
+  where
+    signatory instrumentId.admin, regularAccountOwner allocation.authorizer
+    observer settlement.executors
+    ensure
+      isValidSettlementInfoV2 settlement &&
+      isValidAllocationSpecificationV2 (\iid -> iid == instrumentId.id) allocation &&
+      allocation.admin == instrumentId.admin &&
+      not (allocation.committed && isNone allocation.settlementDeadline) &&
+      numIterations >= 0 &&
+      isBasicAccount allocation.authorizer &&
+      all (\leg -> isBasicAccount leg.otherside) allocation.transferLegSides
+
+    interface instance AllocationV2.Allocation for CircleStablecoinAllocation where
+      view = AllocationV2.AllocationView with
+        originalAllocationCid
+        settlement
+        allocation
+        holdingCids = map toInterfaceContractId this.holdingCids
+        createdAt
+        numIterations
+        expiresAt = Some expiresAt
+        availableActions =
+          allocationV2_availableActionsDefault settlement.executors allocation
+        meta
+
+      allocation_settleImpl self arg =
+        settleAllocationCore this self arg $
+          archive (fromInterfaceContractId @CircleStablecoinAllocation self)
+
+      allocation_cancelImpl self arg =
+        cancelAllocationCore this arg $
+          archive (fromInterfaceContractId @CircleStablecoinAllocation self)
+
+      allocation_withdrawImpl self arg =
+        withdrawAllocationCore this arg $
+          archive (fromInterfaceContractId @CircleStablecoinAllocation self)
+
+      allocation_settleExtraObservers _arg = observer this
+      allocation_cancelExtraObservers _arg = observer this
+      allocation_withdrawExtraObservers _arg = observer this
+
+-- | Version-agnostic settle body. Runs validation, archives the locked
+-- backing, delegates the enclosing-contract archive to `archiveSelf` (so
+-- the caller can archive whichever template wraps this allocation), then
+-- computes rollover arithmetic, creates payout + next-iteration holdings,
+-- optionally creates the next-iteration allocation (with `originalAllocationCid`
+-- preserving the chain ancestor), and emits the transfer event.
+--
+-- `self` is the v2-interface CID of the allocation being settled. It seeds
+-- the next iteration's `originalAllocationCid` when this is the first
+-- rollover; subsequent iterations preserve `this.originalAllocationCid`
+-- so the whole chain points back to the same ancestor.
+settleAllocationCore :
+  CircleStablecoinAllocation ->
+  ContractId AllocationV2.Allocation ->
+  AllocationV2.Allocation_Settle ->
+  Update () ->
+  Update AllocationV2.AllocationResult
+settleAllocationCore this self arg archiveSelf = do
+  -- `arg.actors` must set-equal exactly `admin + executors` — extras
+  -- on the caller side are rejected.
+  checkActors arg.actors [this.instrumentId.admin :: this.settlement.executors]
+  whenSome this.allocation.settlementDeadline $
+    assertWithinDeadline "allocation.settlementDeadline"
+  -- Per-iteration `expiresAt` is intentionally NOT gated here. Matches
+  -- Amulet (whose `allocation_settleImpl` checks only `settlementDeadline`)
+  -- and CIP-0112 §4.3.4 ("MAY expire" — not "MUST refuse settle"). The
+  -- field remains observable so admin cleanup / registry monitoring can
+  -- read it, but a late Settle that refreshes into a future `expiresAt`
+  -- is legal per Splice's `test_refresh_and_withdrawal` conformance.
+
+  -- Iterated-vs-non-iterated arg gating. Duplicates what
+  -- `validateNextIterationArgs` enforces when iterated settlement is off,
+  -- but kept for the clearer, per-field error messages that make caller
+  -- misuse easier to diagnose than the helper's generic aborts.
+  unless (isSome this.allocation.nextIterationFunding) $ do
+    assertMsg
+      "Allocation_Settle: extraTransferLegSides not allowed on non-iterated allocation"
+      (null arg.extraTransferLegSides)
+    assertMsg
+      "Allocation_Settle: nextIterationFunding not allowed on non-iterated allocation"
+      (isNone arg.nextIterationFunding)
+  validateNextIterationArgs "Allocation_Settle"
+    (isSome this.allocation.nextIterationFunding)
+    arg.extraTransferLegSides arg.nextIterationFunding
+  -- Key-match on `arg.nextIterationFunding` is enforced by the recreated
+  -- allocation's ensure clause below (`isValidAllocationSpecificationV2`
+  -- checks every funding-map entry against `instrumentId.id`), so a
+  -- foreign-key rollover arg would fail at `create` in the rollover branch.
+
+  (_, state) <- fetchByKey @CircleStablecoinState this.instrumentId
+  assertMsg "instrument is paused" (not state.paused)
+  let authorizerOwner = regularAccountOwner this.allocation.authorizer
+      allLegs = this.allocation.transferLegSides ++ arg.extraTransferLegSides
+  -- Per-leg shape guard on the combined set. Delegates to Splice's own
+  -- spec validator by re-running it against a synthetic allocation whose
+  -- legs are the union of stored + extras. Covers instrument-match,
+  -- `(transferLegId, side)` uniqueness, positive amounts, and
+  -- no-account-metadata on `leg.meta`. Basic-account otherside isn't in
+  -- Splice's validator, so we assert it separately.
+  assertMsg "Allocation_Settle: combined transfer legs are invalid"
+    (isValidAllocationSpecificationV2 (== this.instrumentId.id)
+      (this.allocation with transferLegSides = allLegs))
+  assertMsg "Allocation_Settle: transfer leg otherside must be a basic account"
+    (all (\leg -> isBasicAccount leg.otherside) allLegs)
+  let othersides = map (regularAccountOwner . (.otherside)) allLegs
+  void $ exerciseByKey @CircleStablecoinBlocklist this.instrumentId
+    CircleStablecoinBlocklist_AssertNotBlocklisted with
+      actor = this.instrumentId.admin
+      targets = authorizerOwner :: (this.settlement.executors <> othersides)
+
+  -- Fetch locked holdings to collect amounts before archiving.
+  -- Validate shape defensively: on the factory path `promote` guarantees
+  -- these invariants, but a direct-template create bypass could produce
+  -- an allocation whose backing doesn't belong to the authorizer, is on
+  -- the wrong instrument, or isn't actually locked.
+  lockedHoldings <- mapA fetch this.holdingCids
+  assertMsg "Allocation_Settle backing must belong to the authorizer"
+    (all (\h -> h.account == basicAccount authorizerOwner) lockedHoldings)
+  assertMsg "Allocation_Settle backing must match the allocation's instrument"
+    (all (\h -> h.instrumentId == this.instrumentId) lockedHoldings)
+  assertMsg "Allocation_Settle backing must be locked"
+    (all (\h -> isSome h.lock) lockedHoldings)
+  mapA_ archive this.holdingCids
+  archiveSelf
+
+  -- Rollover arithmetic (Amulet-mirrored):
+  --   inputAmount        = lockedBackingAmount + netTransferAmount
+  --   outputFundingAmount = nextIterationFunding[instrumentId.id] (or 0)
+  --   payoutAmount       = inputAmount - outputFundingAmount
+  -- inputAmount is signed: net-receiver legs contribute positive credit,
+  -- net-sender legs contribute negative credit. For a non-iterated
+  -- single-sender allocation with matched locked backing, inputAmount == 0
+  -- and payoutAmount == 0 (no leftover).
+  let inputFundingAmount = sum (map (.amount) lockedHoldings)
+      netCreditAmount = fromOptional 0.0 $
+        TextMap.lookup this.instrumentId.id
+          (netAllocationCreditAmounts this.allocation.authorizer allLegs)
+      inputAmount = inputFundingAmount + netCreditAmount
+      outputFundingAmount =
+        nextIterationFundingAmount this.instrumentId arg.nextIterationFunding
+      payoutAmount = inputAmount - outputFundingAmount
+  -- Value conservation: caller can't roll over more funding than the
+  -- settled inputs justify. Also catches a net-negative direct-create
+  -- bypass: `outputFundingAmount` is always non-negative, so this implies
+  -- `inputAmount >= 0` too.
+  assertMsg
+    "Allocation_Settle: inputAmount insufficient for outputFundingAmount"
+    (inputAmount >= outputFundingAmount)
+
+  -- Payout Holding for the authorizer. Sender's own account, so this
+  -- is internal accounting, not delivery — no preapproval consultation
+  -- and no additional blocklist gate beyond the one above (which
+  -- already covers the authorizer).
+  payoutHoldingCids <- if payoutAmount > 0.0 then do
+    cid <- create CircleStablecoinHolding with
+      instrumentId = this.instrumentId
+      account = this.allocation.authorizer
+      amount = payoutAmount
+      lock = None
+    pure [toInterfaceContractId @HoldingV2.Holding cid]
+  else pure []
+
+  -- Refreshed per-iteration expiry for the rollover, shared between the new
+  -- backing lock and the next-iteration allocation so Splice's conformance
+  -- invariant `lock.expiresAt == allocation.expiresAt` holds across
+  -- rollovers. Bump is from the current `expiresAt`, so a Settle more than
+  -- one TTL past it produces a value in the past, which
+  -- `computeAllocationExpiry` rejects; Cancel/Withdraw is the recovery path.
+  --
+  -- Only derived when the caller asked for a next iteration, which is the
+  -- only case that reads it. Deriving it unconditionally would gate a
+  -- non-iterated settle on a value nothing consumes, and CIP-0112 5.1
+  -- requires v1 allocations stay settleable via SettleBatch up to
+  -- `settleBefore`.
+  refreshedExpiresAt <- case arg.nextIterationFunding of
+    None -> pure this.expiresAt
+    Some _ ->
+      computeAllocationExpiry "allocation.refreshedExpiresAt" this.expiresAt
+        this.allocation.settlementDeadline
+
+  -- New locked backing for the next iteration.
+  newLockedCids <- if outputFundingAmount > 0.0 then do
+    let lock = HoldingV2.Lock with
+          holders = dedup this.settlement.executors
+          expiresAt = Some refreshedExpiresAt
+          expiresAfter = None
+          context = Some this.settlement.id
+    cid <- create CircleStablecoinHolding with
+      instrumentId = this.instrumentId
+      account = this.allocation.authorizer
+      amount = outputFundingAmount
+      lock = Some lock
+    pure [cid]
+  else pure []
+
+  -- Next-iteration allocation. Only created when the caller opts in.
+  -- `transferLegSides` is wiped so the next iteration doesn't re-execute
+  -- the original legs; caller supplies the new schedule via
+  -- `extraTransferLegSides` on the *next* Settle. `createdAt` preserves
+  -- the original creation time (an iteration is a continuation of the
+  -- same logical allocation). `originalAllocationCid` seeds from `self`
+  -- on the first rollover; subsequent iterations preserve the chain
+  -- ancestor via `fromOptional self this.originalAllocationCid`.
+  nextIterationAllocationCid <- case arg.nextIterationFunding of
+    None -> pure None
+    Some _ -> do
+      newAllocCid <- create CircleStablecoinAllocation with
+        instrumentId = this.instrumentId
+        settlement = this.settlement
+        allocation = this.allocation with
+          transferLegSides = []
+          nextIterationFunding = arg.nextIterationFunding
+        holdingCids = newLockedCids
+        createdAt = this.createdAt
+        numIterations = this.numIterations + 1
+        originalAllocationCid =
+          Some (fromOptional self this.originalAllocationCid)
+        expiresAt = refreshedExpiresAt
+        meta = this.meta
+      pure (Some (toInterfaceContractId @AllocationV2.Allocation newAllocCid))
+
+  -- Emit through `MovementEvents.logHoldingsChange` so the admin +
+  -- movement monitors observe the event automatically.
+  let newLockedIfaceCids =
+        map (toInterfaceContractId @HoldingV2.Holding) newLockedCids
+      outputHoldingIfaceCids = newLockedIfaceCids ++ payoutHoldingCids
+  movementEmitter <- fetchMovementEmitter this.instrumentId
+  logHoldingsChange movementEmitter
+    (basicAccount authorizerOwner)
+    (map (toInterfaceContractId @HoldingV2.Holding) this.holdingCids)
+    (map allocationLegToEventLeg allLegs)
+    outputHoldingIfaceCids
+    arg.extraArgs
+
+  let authorizerHoldingCids = if null outputHoldingIfaceCids
+        then TextMap.empty
+        else TextMap.fromList [(this.instrumentId.id, outputHoldingIfaceCids)]
+  -- The v1 tx-history parser reads the tag off the `Allocation_Settle`
+  -- exercise, so tagging here covers both direct Settle and the nested
+  -- Settle inside v1 `Allocation_ExecuteTransfer`.
+  pure AllocationV2.AllocationResult with
+    output = AllocationV2.AllocationResult_Settled with
+      nextIterationAllocationCid
+    authorizerHoldingCids
+    meta = allocationSettlementTxHistoryV1ToMeta
+      this.allocation arg.extraArgs.meta
+
+-- | Version-agnostic cancel body. See `settleAllocationCore` for the
+-- `archiveSelf` argument's purpose.
+cancelAllocationCore :
+  CircleStablecoinAllocation ->
+  AllocationV2.Allocation_Cancel ->
+  Update () ->
+  Update AllocationV2.AllocationResult
+cancelAllocationCore this arg archiveSelf = do
+  -- `arg.actors` must set-equal either the executors (any time) or `[admin]`
+  -- (admin-cleanup path, additionally gated on `expiresAt` having passed).
+  -- Matches Splice's `allocationV2_cancelDefaultImpl`: the admin can only
+  -- reclaim funds after the per-iteration expiry, giving the intended
+  -- ~90-day recovery window when an executor abandons the arrangement.
+  -- `None` explicitly rejects admin cancel — mirrors Amulet, where every
+  -- production allocation gets a `Some` at Allocate via `promote` /
+  -- `promoteV1`.
+  checkActors arg.actors [this.settlement.executors, [this.instrumentId.admin]]
+  (_, state) <- fetchByKey @CircleStablecoinState this.instrumentId
+  assertMsg "instrument is paused" (not state.paused)
+
+  let adminCancel = Set.fromList arg.actors /= Set.fromList this.settlement.executors
+      cancelReason =
+        if adminCancel then allocationExpiredCancelReason else allocationCancelReason
+  when adminCancel $
+    assertDeadlineExceeded "allocation.expiresAt" this.expiresAt
+
+  recoveredCids <- forA this.holdingCids $ \bcId -> do
+    backing <- fetch bcId
+    archive bcId
+    create backing with lock = None
+  archiveSelf
+
+  if not (null this.holdingCids) then do
+    movementEmitter <- fetchMovementEmitter this.instrumentId
+    logMergeSplit movementEmitter
+      (basicAccount (regularAccountOwner this.allocation.authorizer))
+      (map (toInterfaceContractId @HoldingV2.Holding) this.holdingCids)
+      cancelReason
+      (map (toInterfaceContractId @HoldingV2.Holding) recoveredCids)
+  else pure ()
+
+  let authorizerHoldingCids = if null recoveredCids
+        then TextMap.empty
+        else TextMap.fromList
+          [(this.instrumentId.id, map (toInterfaceContractId @HoldingV2.Holding) recoveredCids)]
+  let cancelMeta = if adminCancel
+        then reasonToMeta allocationExpiredCancelReason arg.extraArgs.meta
+        else arg.extraArgs.meta
+  pure AllocationV2.AllocationResult with
+    output = AllocationV2.AllocationResult_Cancelled
+    authorizerHoldingCids
+    meta = v1HistoryTagAsUnlockV1 cancelMeta
+
+-- | Version-agnostic withdraw body. See `settleAllocationCore`.
+withdrawAllocationCore :
+  CircleStablecoinAllocation ->
+  AllocationV2.Allocation_Withdraw ->
+  Update () ->
+  Update AllocationV2.AllocationResult
+withdrawAllocationCore this arg archiveSelf = do
+  let authorizerOwner = regularAccountOwner this.allocation.authorizer
+  checkActors arg.actors [[authorizerOwner]]
+  ensureWithdrawIsAllowed this.allocation
+  (_, state) <- fetchByKey @CircleStablecoinState this.instrumentId
+  assertMsg "instrument is paused" (not state.paused)
+
+  recoveredCids <- forA this.holdingCids $ \bcId -> do
+    backing <- fetch bcId
+    archive bcId
+    create backing with lock = None
+  archiveSelf
+
+  if not (null this.holdingCids) then do
+    movementEmitter <- fetchMovementEmitter this.instrumentId
+    logMergeSplit movementEmitter
+      (basicAccount authorizerOwner)
+      (map (toInterfaceContractId @HoldingV2.Holding) this.holdingCids)
+      allocationWithdrawReason
+      (map (toInterfaceContractId @HoldingV2.Holding) recoveredCids)
+  else pure ()
+
+  let authorizerHoldingCids = if null recoveredCids
+        then TextMap.empty
+        else TextMap.fromList
+          [(this.instrumentId.id, map (toInterfaceContractId @HoldingV2.Holding) recoveredCids)]
+  pure AllocationV2.AllocationResult with
+    output = AllocationV2.AllocationResult_Withdrawn
+    authorizerHoldingCids
+    meta = v1HistoryTagAsUnlockV1 arg.extraArgs.meta

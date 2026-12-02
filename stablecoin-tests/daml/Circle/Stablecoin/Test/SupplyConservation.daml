@@ -1,0 +1,172 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Supply conservation across the paths that create, move, and destroy
+-- holdings.
+module Circle.Stablecoin.Test.SupplyConservation where
+
+import DA.Set qualified as Set
+import Daml.Script
+
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Holding.Preapproval
+import Circle.Stablecoin.Test.Common (emptyExtraArgs, usdcInstrumentId)
+import Circle.Stablecoin.Test.TransferFactory.Common
+  ( assertSupply
+  , assertSupplyMatchesHoldings
+  , bootstrapMint
+  , createPreapproval
+  , exerciseBurn
+  , exerciseJointTransfer
+  , exerciseMint
+  , exerciseTransfer
+  , mintDisclosures
+  , mintTransferAmount
+  , regularTransfer
+  )
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+
+-- | Receiver holdings of a completed one-step result.
+completedReceiverHoldings :
+  TransferInstructionV2.TransferInstructionResult ->
+  [ContractId CircleStablecoinHolding]
+completedReceiverHoldings result = case result.output of
+  TransferInstructionV2.TransferInstructionResult_Completed{receiverHoldingCids} ->
+    map (fromInterfaceContractId @CircleStablecoinHolding) receiverHoldingCids
+  _ -> []
+
+-- | The single sender change holding of a transfer result.
+senderChange :
+  TransferInstructionV2.TransferInstructionResult ->
+  Script (ContractId CircleStablecoinHolding)
+senderChange result =
+  case map (fromInterfaceContractId @CircleStablecoinHolding) result.senderChangeCids of
+    [cid] -> pure cid
+    _ -> abort "expected exactly one sender change holding"
+
+-- | The instruction of a pending two-step result.
+pendingInstruction :
+  TransferInstructionV2.TransferInstructionResult ->
+  Script (ContractId TransferInstructionV2.TransferInstruction)
+pendingInstruction result = case result.output of
+  TransferInstructionV2.TransferInstructionResult_Pending cid -> pure cid
+  _ -> abort "expected a pending two-step transfer"
+
+-- | A mint; direct transfers through a preapproval via the factory and
+-- outside it; a receiver co-signed transfer; two-step transfers that are
+-- accepted, rejected, and withdrawn; and a burn each keep the active holdings
+-- summing to total supply. A direct `Preapproval_Mint` is deliberately not
+-- here: it skips the allowance and supply, as
+-- `test_preapproval_mint_direct_skips_allowance_and_supply` pins.
+test_supply_matches_holdings_across_flows : Script ()
+test_supply_matches_holdings_across_flows = script do
+  admin <- allocateParty "conservation-admin"
+  minter <- allocateParty "conservation-minter"
+  alice <- allocateParty "conservation-alice"
+  bob <- allocateParty "conservation-bob"
+  ( transferFactoryCid
+    , _
+    , stateCid
+    , minterStateCid
+    , (supplyCid, preapprovalCid, eventEmitterCid)
+    ) <-
+    bootstrapMint admin minter alice 100.0 False Set.empty (Set.singleton minter)
+  let instrumentId = usdcInstrumentId admin
+  disclosures <-
+    mintDisclosures
+      admin
+      transferFactoryCid
+      stateCid
+      minterStateCid
+      supplyCid
+      preapprovalCid
+      eventEmitterCid
+  now <- getTime
+
+  -- Mint 100 to Alice.
+  minted <- exerciseMint minter disclosures transferFactoryCid
+    (mintTransferAmount instrumentId alice now 100.0) [minter]
+  [mintedCid] <- pure (completedReceiverHoldings minted)
+  assertSupply admin 100.0
+  assertSupplyMatchesHoldings admin
+
+  -- Alice sends 40 to the minter through the minter's preapproval.
+  minterPreapprovalCid <- createPreapproval admin minter instrumentId
+  (direct, _) <- exerciseTransfer admin alice transferFactoryCid
+    (regularTransfer alice minter instrumentId 40.0 now [mintedCid])
+    emptyExtraArgs
+  [minterCid] <- pure (completedReceiverHoldings direct)
+  aliceChangeCid <- senderChange direct
+  assertSupplyMatchesHoldings admin
+
+  -- Alice sends 20 to Bob in two steps. The locked holding still counts.
+  (pending, _) <- exerciseTransfer admin alice transferFactoryCid
+    (regularTransfer alice bob instrumentId 20.0 now [aliceChangeCid])
+    emptyExtraArgs
+  instructionCid <- pendingInstruction pending
+  acceptChangeCid <- senderChange pending
+  assertSupplyMatchesHoldings admin
+  _ <- submit (actAs admin <> actAs bob) $
+    exerciseCmd instructionCid TransferInstructionV2.TransferInstruction_Accept with
+      actors = [bob]
+      extraArgs = emptyExtraArgs
+  assertSupplyMatchesHoldings admin
+
+  -- Alice sends 10 to Bob, who co-signs; Bob has no preapproval.
+  (cosigned, _) <- exerciseJointTransfer admin alice bob transferFactoryCid
+    (regularTransfer alice bob instrumentId 10.0 now [acceptChangeCid])
+    emptyExtraArgs
+  cosignChangeCid <- senderChange cosigned
+  assertSupplyMatchesHoldings admin
+
+  -- Alice and the admin exercise the minter's preapproval directly, outside
+  -- the factory, to send it 5.
+  directOutside <- submit (actAs admin <> actAs alice) $
+    exerciseCmd minterPreapprovalCid Preapproval_Transfer with
+      transfer = regularTransfer alice minter instrumentId 5.0 now [cosignChangeCid]
+      extraArgs = emptyExtraArgs
+  [outsideChangeCid] <- pure directOutside.senderChangeCids
+  assertSupplyMatchesHoldings admin
+
+  -- Alice offers Bob 5 in two steps and Bob rejects it.
+  (rejected, _) <- exerciseTransfer admin alice transferFactoryCid
+    (regularTransfer alice bob instrumentId 5.0 now [outsideChangeCid])
+    emptyExtraArgs
+  rejectedInstructionCid <- pendingInstruction rejected
+  rejectChangeCid <- senderChange rejected
+  assertSupplyMatchesHoldings admin
+  _ <- submit (actAs admin <> actAs bob) $
+    exerciseCmd rejectedInstructionCid TransferInstructionV2.TransferInstruction_Reject with
+      actors = [bob]
+      extraArgs = emptyExtraArgs
+  assertSupplyMatchesHoldings admin
+
+  -- Alice offers Bob 5 in two steps and withdraws it.
+  (withdrawn, _) <- exerciseTransfer admin alice transferFactoryCid
+    (regularTransfer alice bob instrumentId 5.0 now [rejectChangeCid])
+    emptyExtraArgs
+  withdrawnInstructionCid <- pendingInstruction withdrawn
+  assertSupplyMatchesHoldings admin
+  _ <- submit (actAs admin <> actAs alice) $
+    exerciseCmd withdrawnInstructionCid TransferInstructionV2.TransferInstruction_Withdraw with
+      actors = [alice]
+      extraArgs = emptyExtraArgs
+  assertSupplyMatchesHoldings admin
+
+  -- The minter burns what it received.
+  _ <- exerciseBurn admin minter transferFactoryCid [minterCid] 40.0
+  assertSupply admin 60.0
+  assertSupplyMatchesHoldings admin

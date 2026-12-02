@@ -1,0 +1,194 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | `updateMetadata` intent tests.
+module Circle.Stablecoin.Test.Intent.Metadata where
+
+import DA.Assert ((===))
+import DA.Foldable (mapA_)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (usdcInstrumentId)
+import Circle.Stablecoin.Test.Intent.Common
+import Circle.Stablecoin.Common.Types
+
+test_intent_update_metadata_replaces_fields_and_emits_event : Script ()
+test_intent_update_metadata_replaces_fields_and_emits_event = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-success"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  let args = UpdateMetadataArgs with
+        newName = "Circle Dollar"
+        newSymbol = "USDC2"
+        newCurrency = "USD2"
+  tree <- submitMetadataUpdateTree
+    fixture
+    fixture.metadataUpdater
+    metadataUpdaterKey.privateKey
+    args
+  assertMetadataUpdatedEvent tree args
+  None <- queryContractId fixture.admin fixture.stateCid
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  nextState.metadata.values === TextMap.fromList
+    [ ("name", "Circle Dollar")
+    , ("symbol", "USDC2")
+    , ("currency", "USD2")
+    , ("decimals", "6")
+    , ("circle.com/classification", "stablecoin")
+    ]
+  assertStateNonce nextState fixture.metadataUpdater 1
+  assertStateNonce nextState fixture.owner 0
+  Some emitterCid <- pure fixture.emitterCid
+  Some _ <- queryContractId fixture.admin emitterCid
+  pure ()
+
+-- | Updating one metadata field must preserve the submitted current values for
+-- the other two fields, which is the normal metadata-maintenance path.
+test_intent_update_metadata_preserves_unchanged_fields : Script ()
+test_intent_update_metadata_preserves_unchanged_fields = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-partial"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  let args = UpdateMetadataArgs "Circle Dollar" "USDC" "USD"
+  tree <- submitMetadataUpdateTree
+    fixture fixture.metadataUpdater metadataUpdaterKey.privateKey args
+  assertMetadataUpdatedEvent tree args
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  nextState.metadata.values === TextMap.fromList
+    [ ("name", "Circle Dollar")
+    , ("symbol", "USDC")
+    , ("currency", "USD")
+    , ("decimals", "6")
+    , ("circle.com/classification", "stablecoin")
+    ]
+  assertStateNonce nextState fixture.metadataUpdater 1
+
+-- | Resubmitting the current metadata is still a successful, auditable admin
+-- intent: every supplied value remains unchanged and the actor nonce advances.
+test_intent_update_metadata_accepts_all_unchanged_values : Script ()
+test_intent_update_metadata_accepts_all_unchanged_values = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-unchanged"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  let args = UpdateMetadataArgs "USD Coin" "USDC" "USD"
+  tree <- submitMetadataUpdateTree
+    fixture fixture.metadataUpdater metadataUpdaterKey.privateKey args
+  assertMetadataUpdatedEvent tree args
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin (usdcInstrumentId fixture.admin)
+  nextState.metadata === fixture.initialMetadata
+  assertStateNonce nextState fixture.metadataUpdater 1
+
+test_intent_update_metadata_rejects_empty_fields : Script ()
+test_intent_update_metadata_rejects_empty_fields = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-empty"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  let invalidArgs =
+        [ UpdateMetadataArgs "" "USDC2" "USD2"
+        , UpdateMetadataArgs "Circle Dollar" "" "USD2"
+        , UpdateMetadataArgs "Circle Dollar" "USDC2" ""
+        ]
+  mapA_
+    (\args -> do
+      submitMetadataUpdateMustFail
+        fixture
+        fixture.metadataUpdater
+        metadataUpdaterKey.privateKey
+        args
+      assertMetadataIntentSourceUnchanged fixture)
+    invalidArgs
+
+test_intent_update_metadata_rejects_non_metadata_updater : Script ()
+test_intent_update_metadata_rejects_non_metadata_updater = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-wrong-role"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    True
+  let args = UpdateMetadataArgs "Circle Dollar" "USDC2" "USD2"
+  submitMetadataUpdateMustFail fixture fixture.owner ownerKey.privateKey args
+  assertMetadataIntentSourceUnchanged fixture
+
+-- | `updateMetadata` does not check `paused`. Also verifies that all three
+-- metadata fields (name, symbol, currency) are written on every call —
+-- `applyUpdateMetadata` overwrites the whole triple, so a regression that
+-- silently dropped one would go undetected by a name-only assertion.
+test_intent_update_metadata_succeeds_while_paused : Script ()
+test_intent_update_metadata_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-paused" ownerKey.publicKey metadataUpdaterKey.publicKey True
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  pauseSig <- signIntent
+    fixture.admin fixture.owner ownerKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.owner PauseArgs expiresAt 0
+    [(0, pauseSig)]
+  let args = UpdateMetadataArgs "New Name" "SYM" "CCY"
+  sig <- signIntent
+    fixture.admin fixture.metadataUpdater metadataUpdaterKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent
+    fixture.admin fixture.relayer pausedStateCid fixture.metadataUpdater args expiresAt 0
+    [(0, sig)]
+  Some nextState <- queryContractId fixture.admin nextStateCid
+  nextState.paused === True
+  TextMap.lookup "name" nextState.metadata.values === Some "New Name"
+  TextMap.lookup "symbol" nextState.metadata.values === Some "SYM"
+  TextMap.lookup "currency" nextState.metadata.values === Some "CCY"
+
+test_intent_update_metadata_missing_emitter_rolls_back : Script ()
+test_intent_update_metadata_missing_emitter_rolls_back = script do
+  ownerKey <- secp256k1generatekeypair
+  metadataUpdaterKey <- secp256k1generatekeypair
+  fixture <- createMetadataIntentFixture
+    "update-metadata-missing-emitter"
+    ownerKey.publicKey
+    metadataUpdaterKey.publicKey
+    False
+  let args = UpdateMetadataArgs "Circle Dollar" "USDC2" "USD2"
+  submitMetadataUpdateMustFail
+    fixture
+    fixture.metadataUpdater
+    metadataUpdaterKey.privateKey
+    args
+  assertMetadataIntentSourceUnchanged fixture

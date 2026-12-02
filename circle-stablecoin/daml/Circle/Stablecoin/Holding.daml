@@ -1,0 +1,62 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Instrument-generic UTXO holdings and their CIP-0112 view.
+module Circle.Stablecoin.Holding where
+
+import Splice.Api.Token.HoldingV1 qualified as HoldingV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.TokenStandard.Utils (accountParties, downcast, isBasicAccount)
+
+-- | A positive stablecoin UTXO jointly controlled by Circle and the parties
+-- of its account.
+--
+-- Signatories are computed via `accountParties instrumentId.admin account`,
+-- which returns `[owner]` for basic accounts and `[owner, provider]` for
+-- custody accounts. We only support basic accounts currently.
+--
+-- The owner may not be the instrument admin. An admin-owned holding would
+-- have the admin as its only signatory, letting the admin create balances
+-- unilaterally; Circle's own balances live on separate operated parties.
+--
+-- The same contract projects through both the v2 and v1 CIP-0112 Holding
+-- interfaces so wallets linked against either package can observe the same
+-- underlying holdings. The v2 view is canonical; the v1 view is derived
+-- from the v2 view via Splice's shared `ForwardCompatible HoldingView`
+-- instance.
+template CircleStablecoinHolding
+  with
+    instrumentId : HoldingV2.InstrumentId
+    account : HoldingV2.Account
+    amount : Decimal
+    lock : Optional HoldingV2.Lock
+  where
+    signatory instrumentId.admin, accountParties instrumentId.admin account
+    -- basic account only; remove `isBasicAccount` to enable custody
+    ensure amount > 0.0 && isBasicAccount account
+      && account.owner /= Some instrumentId.admin
+
+    interface instance HoldingV2.Holding for CircleStablecoinHolding where
+      view = HoldingV2.HoldingView with
+        account
+        instrumentId
+        amount
+        lock
+        meta = emptyMetadata
+
+    interface instance HoldingV1.Holding for CircleStablecoinHolding where
+      view = downcast (view (toInterface @HoldingV2.Holding this))

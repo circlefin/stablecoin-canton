@@ -1,0 +1,220 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Reusable receiver consent for direct stablecoin delivery.
+module Circle.Stablecoin.Holding.Preapproval where
+
+import DA.Action (void)
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.Set qualified as Set
+
+import Circle.Stablecoin.Instrument.Blocklist
+import Circle.Stablecoin.Holding
+import Circle.Stablecoin.Instrument.MovementEvents (fetchMovementEmitter, logMint)
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Transfer.Settlement (executeDirectTransfer)
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (ExtraArgs)
+import Splice.Api.Token.TransferInstructionV2 qualified as TransferInstructionV2
+import Splice.TokenStandard.Utils (
+    basicAccount,
+    ensureBasicAccount,
+    isValidTransferV2,
+    mintAccount,
+    regularAccountOwner,
+  )
+
+-- | Result of `Preapproval_Transfer`.
+data Preapproval_TransferResult = Preapproval_TransferResult with
+    holdingCid : ContractId CircleStablecoinHolding
+    senderChangeCids : [ContractId CircleStablecoinHolding]
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `Preapproval_Mint`.
+data Preapproval_MintResult = Preapproval_MintResult with
+    holdingCid : ContractId CircleStablecoinHolding
+  deriving (Eq, Show, Serializable)
+
+-- | Result of `Preapproval_Revoke`. Empty; present so the choice can return data later.
+data Preapproval_RevokeResult = Preapproval_RevokeResult {}
+  deriving (Eq, Show, Serializable)
+
+-- | Long-lived receiver consent to direct delivery.
+--
+-- The receiver's signatory authority propagates into each exercise, but never
+-- with the admin's alone: `Preapproval_Transfer` needs the sender, whose
+-- inputs it debits in the same body as the holding it creates, and
+-- `Preapproval_Mint` needs an enabled minter other than the admin. Both
+-- choices are nonconsuming so the same preapproval CID authorizes repeated
+-- deliveries. Consent ends when the receiver exercises `Preapproval_Revoke`,
+-- which archives this contract.
+template CircleStablecoinHoldingPreapproval
+  with
+    instrumentId : HoldingV2.InstrumentId
+    receiver : Party
+  where
+    signatory instrumentId.admin, receiver
+
+    key (instrumentId, receiver) : (HoldingV2.InstrumentId, Party)
+    maintainer key._1.admin
+
+    -- | Settle a sender-funded direct transfer into the receiver's account.
+    --
+    -- Controlled by the transfer sender, whose inputs are archived here, so
+    -- the receiver's consent only moves together with a matching debit. The
+    -- admin is a co-controller so that senders reach this only through the
+    -- transfer factory, whose CIP-0112 exercise carries the destination tag
+    -- off-ledger consumers credit deposits by. A direct admin-and-sender
+    -- submit skips the factory, so the body repeats its transfer checks.
+    nonconsuming choice Preapproval_Transfer
+      : Preapproval_TransferResult
+      with
+        transfer : TransferInstructionV2.Transfer
+        extraArgs : ExtraArgs
+      controller regularAccountOwner transfer.sender, instrumentId.admin
+      do
+        (_, state) <- fetchByKey @CircleStablecoinState instrumentId
+        assertMsg "instrument is paused" (not state.paused)
+        validateDelivery instrumentId receiver transfer
+        ensureBasicAccount "sender" transfer.sender
+        (holdingCid, senderChangeCids) <- executeDirectTransfer instrumentId transfer
+        pure Preapproval_TransferResult with holdingCid; senderChangeCids
+
+    -- | Mint `transfer` into the receiver's account: create the holding and
+    -- log its CIP-0112 mint event.
+    --
+    -- Needs both the admin and an enabled minter other than the admin, so
+    -- the admin cannot mint alone. The transfer factory's mint debits the
+    -- allowance and increments supply beside this exercise rather than
+    -- inside it: the receiver signs the preapproval, so it witnesses
+    -- everything under this choice and would otherwise see the minter's
+    -- allowance and the total supply. The receiver observes the mint event
+    -- anyway, so that stays here. A direct admin-and-minter exercise
+    -- therefore skips the allowance and supply, as those two could anyway by
+    -- creating a minter-owned holding; off-ledger reconciliation of holdings
+    -- against total supply covers both.
+    nonconsuming choice Preapproval_Mint
+      : Preapproval_MintResult
+      with
+        minter : Party
+        transfer : TransferInstructionV2.Transfer
+        extraArgs : ExtraArgs
+      controller instrumentId.admin, minter
+      do
+        (_, state) <- fetchByKey @CircleStablecoinState instrumentId
+        assertMsg "instrument is paused" (not state.paused)
+        -- Otherwise the controllers collapse to the admin alone.
+        assertMsg "minter cannot be the instrument admin"
+          (minter /= instrumentId.admin)
+        assertMsg "minter is not a registered minter"
+          (Set.member minter state.enabledMinters)
+        assertMsg "mint transfer sender must be the mint account"
+          (transfer.sender == mintAccount)
+        assertMsg "mint transfer must not consume holdings"
+          (null transfer.inputHoldingCids)
+        validateDelivery instrumentId receiver transfer
+        void $ exerciseByKey @CircleStablecoinBlocklist instrumentId
+          CircleStablecoinBlocklist_AssertNotBlocklisted with
+            actor = instrumentId.admin
+            targets = [minter, receiver]
+        holdingCid <- create CircleStablecoinHolding with
+          instrumentId
+          account = transfer.receiver
+          amount = transfer.amount
+          lock = None
+        movementEmitter <- fetchMovementEmitter instrumentId
+        logMint
+          movementEmitter
+          minter
+          transfer.receiver
+          transfer.amount
+          transfer.meta
+          [toInterfaceContractId holdingCid]
+        pure Preapproval_MintResult with holdingCid
+
+    -- | Archive the preapproval to end the receiver's standing consent.
+    choice Preapproval_Revoke : Preapproval_RevokeResult
+      with
+        extraArgs : ExtraArgs
+      controller receiver
+      do
+        (_, state) <- fetchByKey @CircleStablecoinState instrumentId
+        assertMsg "instrument is paused" (not state.paused)
+        pure Preapproval_RevokeResult
+
+-- | The transfer factory's checks on a transfer delivered through
+-- `receiver`'s preapproval, repeated because both preapproval choices can be
+-- exercised outside the factory: matching receiver and instrument, a
+-- positive amount, deadlines, and no reserved account metadata.
+validateDelivery :
+  HoldingV2.InstrumentId -> Party -> TransferInstructionV2.Transfer -> Update ()
+validateDelivery instrumentId receiver transfer = do
+  assertMsg "transfer receiver does not match preapproval"
+    (transfer.receiver == basicAccount receiver)
+  assertMsg "transfer instrument does not match preapproval"
+    (transfer.instrumentId == instrumentId)
+  assertMsg "transfer amount must be positive" (transfer.amount > 0.0)
+  assertDeadlineExceeded "transfer.requestedAt" transfer.requestedAt
+  assertWithinDeadline "transfer.executeBefore" transfer.executeBefore
+  assertMsg "transfer is invalid" (isValidTransferV2 transfer)
+
+-- | Result of `PreapprovalFactory_CreatePreapproval`.
+data PreapprovalFactory_CreatePreapprovalResult =
+  PreapprovalFactory_CreatePreapprovalResult with
+    preapprovalCid : ContractId CircleStablecoinHoldingPreapproval
+  deriving (Eq, Show, Serializable)
+
+-- | Stable per-instrument entry point for receiver-created preapprovals.
+--
+-- Receiver control records explicit consent; the admin signatory authority on
+-- the factory propagates to create the dual-signatory preapproval. The receiver
+-- is an external controller rather than a factory stakeholder, so callers on
+-- other participants must receive an explicit disclosure of the factory.
+template CircleStablecoinPreapprovalFactory
+  with
+    instrumentId : HoldingV2.InstrumentId
+  where
+    signatory instrumentId.admin
+
+    key instrumentId : HoldingV2.InstrumentId
+    maintainer key.admin
+
+    -- | Create consent without consuming the factory's stable CID. Returns
+    -- the receiver's existing preapproval when one is already active.
+    -- Deliberately not blocklist-gated: delivery is, via `Preapproval_Transfer`
+    -- and `Preapproval_Mint`.
+    nonconsuming choice PreapprovalFactory_CreatePreapproval
+      : PreapprovalFactory_CreatePreapprovalResult
+      with
+        receiver : Party
+        extraArgs : ExtraArgs
+      controller receiver
+      do
+        -- The admin cannot own a holding, so its preapproval could never
+        -- deliver anything.
+        assertMsg "preapproval receiver cannot be the instrument admin"
+          (receiver /= instrumentId.admin)
+        (_, state) <- fetchByKey @CircleStablecoinState instrumentId
+        assertMsg "instrument is paused" (not state.paused)
+        -- Best-effort: concurrent creates both see `None` and both create,
+        -- so this is not a uniqueness guarantee.
+        existing <-
+          lookupByKey @CircleStablecoinHoldingPreapproval (instrumentId, receiver)
+        preapprovalCid <- case existing of
+          Some cid -> pure cid
+          None ->
+            create CircleStablecoinHoldingPreapproval with instrumentId; receiver
+        pure PreapprovalFactory_CreatePreapprovalResult with preapprovalCid

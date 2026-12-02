@@ -1,0 +1,102 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance
+-- with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software distributed under the License is distributed
+-- on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for
+-- the specific language governing permissions and limitations under the License.
+
+-- | Public interface for the N-way holding split offered by Circle Stablecoin.
+--
+-- Not a CIP-0112 primitive: `TransferFactory_Transfer` produces one receiver
+-- output plus optional change, so N-way (N >= 3) reshapes of a single account's
+-- holdings are not expressible through the token standard. This interface fills
+-- that gap.
+--
+-- V2-only by design: holdings are passed and returned as
+-- `Splice.Api.Token.HoldingV2.Holding`, so V1-only integrators cannot supply
+-- inputs or consume the result.
+module Circle.Api.Stablecoin.TokenSplitV1 where
+
+import Splice.Api.Token.HoldingV2 (Holding, InstrumentId)
+import Splice.Api.Token.MetadataV1 (ExtraArgs, Metadata)
+
+-- | View of a split factory.
+data TokenSplitFactoryView = TokenSplitFactoryView with
+    admin : Party
+      -- ^ The party administering the instrument this factory can split.
+    instrumentId : InstrumentId
+      -- ^ The instrument this factory splits. Inputs of any other instrument
+      -- MUST be rejected.
+    meta : Metadata
+      -- ^ Additional metadata, used for extensibility.
+  deriving (Show, Eq)
+
+-- | Result of `TokenSplitFactory_Split`.
+data TokenSplitFactory_SplitResult = TokenSplitFactory_SplitResult with
+    outputHoldingCids : [ContractId Holding]
+      -- ^ The created holdings, in the same order as the requested amounts.
+    meta : Metadata
+      -- ^ Additional metadata produced by the implementation, used for
+      -- extensibility. Callers MUST NOT rely on it echoing `extraArgs.meta`;
+      -- to correlate a result, read the choice argument from the transaction.
+  deriving (Show, Eq)
+
+-- | Reshapes one account's unlocked holdings into a new set of holdings on the
+-- same account. Retrieved from the registry and exercised by the holding owner.
+interface TokenSplitFactory where
+  viewtype TokenSplitFactoryView
+
+  tokenSplitFactory_splitImpl :
+    ContractId TokenSplitFactory -> TokenSplitFactory_Split -> Update TokenSplitFactory_SplitResult
+  tokenSplitFactory_splitExtraObservers : TokenSplitFactory_Split -> [Party]
+  tokenSplitFactory_publicFetchImpl :
+    ContractId TokenSplitFactory -> TokenSplitFactory_PublicFetch -> Update TokenSplitFactoryView
+
+  nonconsuming choice TokenSplitFactory_Split : TokenSplitFactory_SplitResult
+    -- ^ Archive `holdingCids` and create one holding per entry in `amounts`,
+    -- all on the account the inputs share.
+    --
+    -- Implementations MUST require that the inputs are unlocked, share one
+    -- account and instrument, that the instrument is the one this factory
+    -- administers, and that `amounts` sums to the input total: no change is
+    -- created and no value is destroyed.
+    with
+      instrumentId : InstrumentId
+        -- ^ The instrument the caller intends to split.
+        --
+        -- Implementations MUST validate that it matches the factory's own
+        -- instrument, and that every input holding belongs to it. Binding the
+        -- registry into the signed command is what makes it safe to exercise a
+        -- factory obtained from an untrusted source.
+      holdingCids : [ContractId Holding]
+        -- ^ Holdings to consume. MUST be non-empty and MUST NOT repeat.
+      amounts : [Decimal]
+        -- ^ Amounts of the holdings to create. MUST be non-empty and positive.
+      actors : [Party]
+        -- ^ Parties exercising the split.
+        --
+        -- Implementations MUST accept the owner of the account the inputs
+        -- share. Implementations that support accounts with a provider MAY
+        -- also accept that provider acting alongside the owner. In both
+        -- cases implementations MUST check the concrete values to avoid
+        -- unauthorized reshaping of an account's holdings.
+      extraArgs : ExtraArgs
+        -- ^ Additional choice arguments. Implementations MAY ignore
+        -- `extraArgs.context`; they SHOULD surface `extraArgs.meta` on the
+        -- events they emit so callers can correlate the split.
+    observer tokenSplitFactory_splitExtraObservers this arg
+    controller actors
+    do tokenSplitFactory_splitImpl this self arg
+
+  nonconsuming choice TokenSplitFactory_PublicFetch : TokenSplitFactoryView
+    -- ^ Read the factory's view, so a caller can confirm the admin and
+    -- instrument it expects before exercising a split.
+    with
+      actors : [Party]
+        -- ^ Parties executing the fetch.
+    controller actors
+    do tokenSplitFactory_publicFetchImpl this self arg

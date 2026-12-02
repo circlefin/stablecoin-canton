@@ -1,0 +1,590 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Configure / remove controller intent tests.
+module Circle.Stablecoin.Test.Intent.Controller where
+
+import DA.Assert ((===))
+import DA.Map qualified as Map
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.MinterState (CircleStablecoinMinterState(..))
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (usdcInstrumentId)
+import Circle.Stablecoin.Test.Intent.Common
+import Circle.Stablecoin.Common.Types
+
+test_intent_configure_controller_inserts_binding_without_enabling_minter : Script ()
+test_intent_configure_controller_inserts_binding_without_enabling_minter = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-controller-insert"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  newController <- allocateParty "configure-controller-insert-new-controller"
+  newMinter <- allocateParty "configure-controller-insert-new-minter"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureControllerArgs newController newMinter
+  signature <- signIntent
+    fixture.admin
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    0
+    expiresAt
+    args
+  tree <- submitIntentTree
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    fixture.masterMinter
+    args
+    expiresAt
+    0
+    [(0, signature)]
+  assertControllerConfiguredEvent tree newController newMinter
+  None <- queryContractId fixture.admin fixture.stateCid
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  assertControllerBinding nextState newController newMinter
+  assertControllerBinding nextState fixture.minterController fixture.minter
+  assertControllerBinding nextState fixture.otherController fixture.otherMinter
+  assertStateNonce nextState fixture.masterMinter 1
+  -- Minter enablement is represented solely by this keyed contract. Binding a
+  -- controller must therefore leave the new minter unable to mint or burn.
+  -- TODO: Once mint and burn delegation is implemented, exercise both flows
+  -- here and assert that they fail until ConfigureMinter enables the minter.
+  newMinterStates <- queryAllByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, newMinter)
+  newMinterStates === []
+
+test_intent_configure_controller_rebind_preserves_old_minter_until_configure : Script ()
+test_intent_configure_controller_rebind_preserves_old_minter_until_configure = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-controller-rebind"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  reboundStateCid <- submitConfigureController
+    fixture
+    fixture.minterController
+    fixture.otherMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+  Some reboundState <- queryContractId fixture.admin reboundStateCid
+  assertControllerBinding
+    reboundState fixture.minterController fixture.otherMinter
+  assertStateNonce reboundState fixture.masterMinter 1
+  -- Rebinding is not RemoveMinter: the old minter remains enabled with the
+  -- exact same state contract and allowance.
+  Some originalMinterState <-
+    queryContractId fixture.admin originalMinterStateCid
+  originalMinterState.allowance === 80.0
+  Some (currentOriginalMinterStateCid, currentOriginalMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+  currentOriginalMinterStateCid === originalMinterStateCid
+  currentOriginalMinterState.allowance === 80.0
+  -- The newly bound minter stays disabled until its controller explicitly
+  -- executes ConfigureMinter.
+  reboundMinterStates <- queryAllByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, fixture.otherMinter)
+  reboundMinterStates === []
+  configuredStateCid <- submitConfigureMinter
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    reboundStateCid
+    0
+    125.0
+  Some configuredState <- queryContractId fixture.admin configuredStateCid
+  assertControllerBinding
+    configuredState fixture.minterController fixture.otherMinter
+  assertStateNonce configuredState fixture.masterMinter 1
+  assertStateNonce configuredState fixture.minterController 1
+  Some (_, reboundMinterState) <- queryByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, fixture.otherMinter)
+  reboundMinterState.allowance === 125.0
+
+test_intent_configure_controller_allows_multiple_controllers_same_minter : Script ()
+test_intent_configure_controller_allows_multiple_controllers_same_minter = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-controller-shared-minter"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  nextStateCid <- submitConfigureController
+    fixture
+    fixture.otherController
+    fixture.minter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+  Some nextState <- queryContractId fixture.admin nextStateCid
+  assertControllerBinding nextState fixture.minterController fixture.minter
+  assertControllerBinding nextState fixture.otherController fixture.minter
+  assertStateNonce nextState fixture.masterMinter 1
+  minterStates <- queryAllByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, fixture.minter)
+  minterStates === []
+
+test_intent_configure_controller_allows_same_party_as_controller_and_minter : Script ()
+test_intent_configure_controller_allows_same_party_as_controller_and_minter = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-controller-self-binding"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  selfBound <- allocateParty "configure-controller-self-binding-party"
+  nextStateCid <- submitConfigureController
+    fixture
+    selfBound
+    selfBound
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+  Some nextState <- queryContractId fixture.admin nextStateCid
+  assertControllerBinding nextState selfBound selfBound
+  assertControllerBinding nextState fixture.minterController fixture.minter
+  assertControllerBinding nextState fixture.otherController fixture.otherMinter
+  assertStateNonce nextState fixture.masterMinter 1
+  selfBoundMinterStates <- queryAllByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, selfBound)
+  selfBoundMinterStates === []
+
+test_intent_configure_controller_rejects_non_master_minter : Script ()
+test_intent_configure_controller_rejects_non_master_minter = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-controller-wrong-role"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  let args =
+        ConfigureControllerArgs fixture.minterController fixture.otherMinter
+  submitConfigureControllerMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    args
+  assertConfigureControllerRejected
+    fixture fixture.minterController fixture.minter 0
+
+test_intent_configure_controller_rejects_invalid_signature : Script ()
+test_intent_configure_controller_rejects_invalid_signature = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-controller-bad-signature"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  let args =
+        ConfigureControllerArgs fixture.minterController fixture.otherMinter
+  submitConfigureControllerMustFail
+    fixture
+    fixture.masterMinter
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    args
+  assertConfigureControllerRejected
+    fixture fixture.masterMinter fixture.minter 0
+
+test_intent_configure_controller_rejects_wrong_nonce : Script ()
+test_intent_configure_controller_rejects_wrong_nonce = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-controller-bad-nonce"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  let args =
+        ConfigureControllerArgs fixture.minterController fixture.otherMinter
+  submitConfigureControllerMustFail
+    fixture
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    1
+    args
+  assertConfigureControllerRejected
+    fixture fixture.masterMinter fixture.minter 0
+
+test_intent_configure_controller_missing_emitter_rolls_back : Script ()
+test_intent_configure_controller_missing_emitter_rolls_back = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-controller-missing-emitter"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with includeEmitter = False; minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  let args =
+        ConfigureControllerArgs fixture.minterController fixture.otherMinter
+  submitConfigureControllerMustFail
+    fixture
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+    args
+  assertConfigureControllerRejected
+    fixture fixture.masterMinter fixture.minter 0
+  Some originalMinterState <-
+    queryContractId fixture.admin originalMinterStateCid
+  originalMinterState.allowance === 80.0
+  Some (currentMinterStateCid, currentMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+  currentMinterStateCid === originalMinterStateCid
+  currentMinterState.allowance === 80.0
+  reboundMinterStates <- queryAllByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, fixture.otherMinter)
+  reboundMinterStates === []
+
+-- | `configureController` does not check `paused`: pausing an instrument
+-- and then submitting a `ConfigureController` intent inserts a *new*
+-- controller → minter binding without failing on the pause guard. The
+-- fixture pre-seeds one binding, so we can assert the map grew from
+-- size 1 to size 2.
+-- In `createOwnershipControllerIntentFixture`, pauser = owner (has registered key).
+test_intent_configure_controller_succeeds_while_paused : Script ()
+test_intent_configure_controller_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  controllerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipControllerIntentFixture
+    "configure-ctrl-paused" ownerKey.publicKey masterMinterKey.publicKey controllerKey.publicKey
+  newController <- allocateParty "configure-ctrl-paused-new-controller"
+  newMinter <- allocateParty "configure-ctrl-paused-new-minter"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  pauseSig <- signIntent
+    fixture.overlapAdmin fixture.overlapOwner ownerKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer fixture.overlapStateCid
+    fixture.overlapOwner PauseArgs expiresAt 0 [(0, pauseSig)]
+  let args = ConfigureControllerArgs newController newMinter
+  sig <- signIntent
+    fixture.overlapAdmin fixture.overlapMasterMinter masterMinterKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer pausedStateCid
+    fixture.overlapMasterMinter args expiresAt 0 [(0, sig)]
+  Some nextState <- queryContractId fixture.overlapAdmin nextStateCid
+  nextState.paused === True
+  Map.lookup newController nextState.minterControllers === Some newMinter
+  Map.lookup fixture.overlapController nextState.minterControllers === Some fixture.overlapMinter
+  Map.size nextState.minterControllers === 2
+
+-- | Submitting `ConfigureController` twice with the same *new* binding
+-- succeeds both times, inserts the binding on the first call, and leaves
+-- the map unchanged on the second. Uses a fresh controller/minter pair
+-- (rather than the fixture's pre-seeded binding) so the assertion is
+-- load-bearing — it would fail if `applyConfigureController` were a no-op.
+test_intent_configure_controller_is_idempotent : Script ()
+test_intent_configure_controller_is_idempotent = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  controllerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipControllerIntentFixture
+    "configure-ctrl-idempotent" ownerKey.publicKey masterMinterKey.publicKey controllerKey.publicKey
+  newController <- allocateParty "configure-ctrl-idempotent-new-controller"
+  newMinter <- allocateParty "configure-ctrl-idempotent-new-minter"
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureControllerArgs newController newMinter
+  sig0 <- signIntent
+    fixture.overlapAdmin fixture.overlapMasterMinter masterMinterKey.privateKey 0 expiresAt args
+  stateCid1 <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer fixture.overlapStateCid
+    fixture.overlapMasterMinter args expiresAt 0 [(0, sig0)]
+  Some stateAfterFirst <- queryContractId fixture.overlapAdmin stateCid1
+  Map.lookup newController stateAfterFirst.minterControllers === Some newMinter
+  Map.size stateAfterFirst.minterControllers === 2
+  sig1 <- signIntent
+    fixture.overlapAdmin fixture.overlapMasterMinter masterMinterKey.privateKey 1 expiresAt args
+  stateCid2 <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer stateCid1
+    fixture.overlapMasterMinter args expiresAt 1 [(0, sig1)]
+  Some finalState <- queryContractId fixture.overlapAdmin stateCid2
+  Map.lookup newController finalState.minterControllers === Some newMinter
+  Map.size finalState.minterControllers === 2
+
+test_intent_remove_controller_unbinds_preserves_minter_and_collects_key : Script ()
+test_intent_remove_controller_unbinds_preserves_minter_and_collects_key = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-controller-unbind"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  enabledStateCid <- submitConfigureMinter
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    80.0
+  Some (originalMinterStateCid, _) <- queryByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, fixture.minter)
+  tree <- submitRemoveControllerTree
+    fixture
+    fixture.minterController
+    masterMinterKey.privateKey
+    enabledStateCid
+    0
+  assertControllerRemovedEvent tree fixture.minterController
+  None <- queryContractId fixture.admin enabledStateCid
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  Map.lookup fixture.minterController nextState.minterControllers === None
+  assertControllerBinding nextState fixture.otherController fixture.otherMinter
+  assertStateNonce nextState fixture.masterMinter 1
+  assertMinterStatePreserved fixture originalMinterStateCid 80.0
+  let controllerConfig = SignerKeyConfig with
+        keys = [controllerKey.publicKey]
+        threshold = 1
+  Map.lookup fixture.minterController nextState.authorizedSignerKeys === None
+  Map.lookup fixture.minterController nextState.authorizedSignerNonces === Some 1
+  Map.lookup fixture.otherController nextState.authorizedSignerKeys ===
+    Some controllerConfig
+
+test_intent_remove_controller_keeps_key_when_party_still_holds_role : Script ()
+test_intent_remove_controller_keeps_key_when_party_still_holds_role = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-controller-retains-role-key"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  boundStateCid <- submitConfigureController
+    fixture
+    fixture.masterMinter
+    fixture.otherMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+  nextStateCid <- submitRemoveController
+    fixture
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    boundStateCid
+    1
+  Some nextState <- queryContractId fixture.admin nextStateCid
+  Map.lookup fixture.masterMinter nextState.minterControllers === None
+  assertControllerBinding nextState fixture.minterController fixture.minter
+  assertControllerBinding nextState fixture.otherController fixture.otherMinter
+  assertStateNonce nextState fixture.masterMinter 2
+  Map.lookup fixture.masterMinter nextState.authorizedSignerKeys ===
+    Some (SignerKeyConfig with
+      keys = [masterMinterKey.publicKey]
+      threshold = 1)
+
+test_intent_remove_controller_rejects_absent_binding : Script ()
+test_intent_remove_controller_rejects_absent_binding = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-controller-absent"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  unknownController <- allocateParty "remove-controller-absent-party"
+  submitRemoveControllerMustFail
+    fixture
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+    (RemoveControllerArgs unknownController)
+  assertRemoveControllerRejected fixture fixture.masterMinter 0
+
+test_intent_remove_controller_rejects_non_master_minter : Script ()
+test_intent_remove_controller_rejects_non_master_minter = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-controller-wrong-role"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  submitRemoveControllerMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (RemoveControllerArgs fixture.minterController)
+  assertRemoveControllerRejected fixture fixture.minterController 0
+
+test_intent_remove_controller_rejects_invalid_signature : Script ()
+test_intent_remove_controller_rejects_invalid_signature = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-controller-bad-signature"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  submitRemoveControllerMustFail
+    fixture
+    fixture.masterMinter
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (RemoveControllerArgs fixture.minterController)
+  assertRemoveControllerRejected fixture fixture.masterMinter 0
+
+test_intent_remove_controller_rejects_wrong_nonce : Script ()
+test_intent_remove_controller_rejects_wrong_nonce = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-controller-bad-nonce"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  submitRemoveControllerMustFail
+    fixture
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    1
+    (RemoveControllerArgs fixture.minterController)
+  assertRemoveControllerRejected fixture fixture.masterMinter 0
+
+test_intent_remove_controller_missing_emitter_rolls_back : Script ()
+test_intent_remove_controller_missing_emitter_rolls_back = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-controller-missing-emitter"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with includeEmitter = False; minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitRemoveControllerMustFail
+    fixture
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+    (RemoveControllerArgs fixture.minterController)
+  assertRemoveControllerRejected fixture fixture.masterMinter 0
+  assertMinterStatePreserved fixture originalMinterStateCid 80.0
+
+-- | `removeController` does not check `paused`.
+test_intent_remove_controller_succeeds_while_paused : Script ()
+test_intent_remove_controller_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  controllerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipControllerIntentFixture
+    "remove-ctrl-paused" ownerKey.publicKey masterMinterKey.publicKey controllerKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  pauseSig <- signIntent
+    fixture.overlapAdmin fixture.overlapOwner ownerKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer fixture.overlapStateCid
+    fixture.overlapOwner PauseArgs expiresAt 0 [(0, pauseSig)]
+  let args = RemoveControllerArgs fixture.overlapController
+  sig <- signIntent
+    fixture.overlapAdmin fixture.overlapMasterMinter masterMinterKey.privateKey 0 expiresAt args
+  nextStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer pausedStateCid
+    fixture.overlapMasterMinter args expiresAt 0 [(0, sig)]
+  Some nextState <- queryContractId fixture.overlapAdmin nextStateCid
+  nextState.paused === True
+  Map.member fixture.overlapController nextState.minterControllers === False
+
+test_intent_remove_controller_retains_pending_owner_keys : Script ()
+test_intent_remove_controller_retains_pending_owner_keys = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  controllerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipControllerIntentFixture
+    "owner-controller-remove"
+    ownerKey.publicKey
+    masterMinterKey.publicKey
+    controllerKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      controllerConfig = SignerKeyConfig with
+        keys = [controllerKey.publicKey]
+        threshold = 1
+      proposal = ProposeOwnerTransferArgs
+        fixture.overlapController controllerConfig
+  proposalSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapOwner ownerKey.privateKey
+    0 expiresAt proposal
+  proposedStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer fixture.overlapStateCid
+    fixture.overlapOwner proposal expiresAt 0 [(0, proposalSignature)]
+  let removeController = RemoveControllerArgs fixture.overlapController
+  removeSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapMasterMinter masterMinterKey.privateKey
+    0 expiresAt removeController
+  removedStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer proposedStateCid
+    fixture.overlapMasterMinter removeController expiresAt 0 [(0, removeSignature)]
+  Some removedState <- queryContractId fixture.overlapAdmin removedStateCid
+  removedState.pendingOwnerTransfer === Some fixture.overlapController
+  Map.lookup fixture.overlapController removedState.minterControllers === None
+  Map.lookup fixture.overlapController removedState.authorizedSignerKeys ===
+    Some controllerConfig
+  assertStateNonce removedState fixture.overlapController 0
+  cancelSignature <- signIntent
+    fixture.overlapAdmin fixture.overlapController controllerKey.privateKey
+    0 expiresAt CancelOwnerTransferArgs
+  nextStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer removedStateCid
+    fixture.overlapController CancelOwnerTransferArgs expiresAt 0
+    [(0, cancelSignature)]
+  Some nextState <- queryContractId fixture.overlapAdmin nextStateCid
+  nextState.pendingOwnerTransfer === None
+  Map.lookup fixture.overlapController nextState.authorizedSignerKeys === None
+  assertStateNonce nextState fixture.overlapController 1

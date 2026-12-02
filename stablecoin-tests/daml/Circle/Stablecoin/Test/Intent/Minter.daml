@@ -1,0 +1,998 @@
+-- Copyright (c) 2026, Circle Internet Group, Inc. All rights reserved.
+--
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Licensed under the Apache License, Version 2.0 (the "License");
+-- you may not use this file except in compliance with the License.
+-- You may obtain a copy of the License at
+--
+--     http://www.apache.org/licenses/LICENSE-2.0
+--
+-- Unless required by applicable law or agreed to in writing, software
+-- distributed under the License is distributed on an "AS IS" BASIS,
+-- WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+-- See the License for the specific language governing permissions and
+-- limitations under the License.
+
+-- | Configure / remove / increment-allowance minter intent tests.
+module Circle.Stablecoin.Test.Intent.Minter where
+
+import DA.Assert ((===))
+import DA.Foldable (mapA_)
+import DA.Map qualified as Map
+import DA.Set qualified as Set
+import DA.Time (addRelTime, seconds)
+import Daml.Script
+
+import Circle.Stablecoin.Instrument.MinterState (CircleStablecoinMinterState(..))
+import Circle.Stablecoin.State
+import Circle.Stablecoin.Test.Common (usdcInstrumentId)
+import Circle.Stablecoin.Test.Intent.Common
+import Circle.Stablecoin.Common.Types
+
+test_intent_configure_minter_creates_state_and_emits_event : Script ()
+test_intent_configure_minter_creates_state_and_emits_event = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-create"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureMinterArgs 100.0
+  signature <- signIntent
+    fixture.admin
+    fixture.minterController
+    controllerKey.privateKey
+    0
+    expiresAt
+    args
+  tree <- submitIntentTree
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    fixture.minterController
+    args
+    expiresAt
+    0
+    [(0, signature)]
+  assertMsg "AdminEvent_MinterConfigured was not exercised"
+    ("AdminEvent_MinterConfigured" `elem` treeExercisedChoices tree)
+  None <- queryContractId fixture.admin fixture.stateCid
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  Map.lookup
+    fixture.minterController
+    nextState.authorizedSignerNonces === Some 1
+  Some (_, minterState) <- queryByKey @CircleStablecoinMinterState
+    fixture.admin
+    (usdcInstrumentId fixture.admin, fixture.minter)
+  minterState.allowance === 100.0
+  Some emitterCid <- pure fixture.emitterCid
+  Some _ <- queryContractId fixture.admin emitterCid
+  pure ()
+
+test_intent_configure_minter_replaces_existing_allowance : Script ()
+test_intent_configure_minter_replaces_existing_allowance = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-update"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  let instrumentId = usdcInstrumentId fixture.admin
+  originalMinterStateCid <- createMinterStateForFixture fixture 75.0
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureMinterArgs 0.0
+  signature <- signIntent
+    fixture.admin
+    fixture.minterController
+    controllerKey.privateKey
+    0
+    expiresAt
+    args
+  nextStateCid <- submitIntent
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    fixture.minterController
+    args
+    expiresAt
+    0
+    [(0, signature)]
+  None <- queryContractId fixture.admin originalMinterStateCid
+  Some (currentMinterStateCid, minterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (instrumentId, fixture.minter)
+  minterState.allowance === 0.0
+  allMinterStates <- queryAllByKey @CircleStablecoinMinterState
+    fixture.admin
+    (instrumentId, fixture.minter)
+  map fst allMinterStates === [currentMinterStateCid]
+  assertNonce
+    fixture.admin
+    nextStateCid
+    fixture.minterController
+    1
+
+-- | Submitting `ConfigureMinter` twice with the same allowance succeeds both
+-- times, leaves the allowance unchanged, and keeps exactly one MinterState
+-- contract live for the (instrument, minter) key.
+test_intent_configure_minter_is_idempotent : Script ()
+test_intent_configure_minter_is_idempotent = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-idempotent"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  let instrumentId = usdcInstrumentId fixture.admin
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureMinterArgs 100.0
+  sig0 <- signIntent
+    fixture.admin fixture.minterController controllerKey.privateKey 0 expiresAt args
+  stateCid1 <- submitIntent
+    fixture.admin fixture.relayer fixture.stateCid fixture.minterController args
+    expiresAt 0 [(0, sig0)]
+  sig1 <- signIntent
+    fixture.admin fixture.minterController controllerKey.privateKey 1 expiresAt args
+  stateCid2 <- submitIntent
+    fixture.admin fixture.relayer stateCid1 fixture.minterController args
+    expiresAt 1 [(0, sig1)]
+  Some (currentMinterStateCid, minterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin (instrumentId, fixture.minter)
+  minterState.allowance === 100.0
+  allMinterStates <- queryAllByKey @CircleStablecoinMinterState
+    fixture.admin (instrumentId, fixture.minter)
+  map fst allMinterStates === [currentMinterStateCid]
+  assertNonce fixture.admin stateCid2 fixture.minterController 2
+
+test_intent_configure_minter_rejects_master_minter_actor : Script ()
+test_intent_configure_minter_rejects_master_minter_actor = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-master-minter"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureMinterArgs 100.0
+  signature <- signIntent
+    fixture.admin
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    0
+    expiresAt
+    args
+  submitIntentMustFail
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    fixture.masterMinter
+    args
+    expiresAt
+    0
+    [(0, signature)]
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.masterMinter
+    0
+  assertMinterStateMissing fixture
+
+test_intent_configure_minter_rejects_while_paused : Script ()
+test_intent_configure_minter_rejects_while_paused = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-paused"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with fixturePaused = True
+  submitConfigureMinterMustFail fixture controllerKey.privateKey 100.0
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.minterController
+    0
+  assertMinterStateMissing fixture
+
+test_intent_configure_minter_rejects_negative_allowance_on_create : Script ()
+test_intent_configure_minter_rejects_negative_allowance_on_create = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-negative-create"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  submitConfigureMinterMustFail fixture controllerKey.privateKey (-1.0)
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.minterController
+    0
+  assertMinterStateMissing fixture
+
+test_intent_configure_minter_rejects_negative_allowance_on_update : Script ()
+test_intent_configure_minter_rejects_negative_allowance_on_update = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-negative-update"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  let instrumentId = usdcInstrumentId fixture.admin
+  minterStateCid <- createMinterStateForFixture fixture 80.0
+  submitConfigureMinterMustFail fixture controllerKey.privateKey (-1.0)
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.minterController
+    0
+  Some minterState <- queryContractId fixture.admin minterStateCid
+  minterState.allowance === 80.0
+
+test_intent_configure_minter_missing_emitter_rolls_back_create : Script ()
+test_intent_configure_minter_missing_emitter_rolls_back_create = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  -- `minterEnabled` is pinned rather than defaulted: this test is about the
+  -- create branch, which a change to the fixture default would move it off.
+  fixture <- createMinterIntentFixture
+    "configure-minter-missing-emitter"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with
+      includeEmitter = False
+      minterEnabled = False
+  submitConfigureMinterMustFail fixture controllerKey.privateKey 100.0
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.minterController
+    0
+  assertMinterStateMissing fixture
+
+test_intent_configure_minter_missing_emitter_rolls_back_update : Script ()
+test_intent_configure_minter_missing_emitter_rolls_back_update = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-missing-emitter-update"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with includeEmitter = False; minterEnabled = True
+  let instrumentId = usdcInstrumentId fixture.admin
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitConfigureMinterMustFail fixture controllerKey.privateKey 100.0
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.minterController
+    0
+  Some originalMinterState <-
+    queryContractId fixture.admin originalMinterStateCid
+  originalMinterState.allowance === 80.0
+  Some (currentMinterStateCid, currentMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (instrumentId, fixture.minter)
+  currentMinterStateCid === originalMinterStateCid
+  currentMinterState.allowance === 80.0
+
+test_intent_increment_minter_allowance_updates_state_and_emits_event : Script ()
+test_intent_increment_minter_allowance_updates_state_and_emits_event = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  tree <- submitAllowanceIntentTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (IncrementMinterAllowanceArgs 25.0)
+  assertMsg "MinterState_IncrementAllowance was not exercised"
+    ("MinterState_IncrementAllowance" `elem` treeExercisedChoices tree)
+  assertMinterAllowanceIncrementedEvent
+    tree fixture.minter 25.0 105.0 fixture.minterController
+  assertSuccessfulAllowanceTransition
+    fixture originalMinterStateCid 1 105.0
+
+test_intent_increment_minter_allowance_rejects_when_paused : Script ()
+test_intent_increment_minter_allowance_rejects_when_paused = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-paused"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with fixturePaused = True; minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitAllowanceIntentMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (IncrementMinterAllowanceArgs 25.0)
+  assertFailedAllowanceTransition
+    fixture originalMinterStateCid fixture.minterController 0 80.0
+
+test_intent_increment_minter_allowance_from_zero : Script ()
+test_intent_increment_minter_allowance_from_zero = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-from-zero"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 0.0
+  tree <- submitAllowanceIntentTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (IncrementMinterAllowanceArgs 25.0)
+  assertMinterAllowanceIncrementedEvent
+    tree fixture.minter 25.0 25.0 fixture.minterController
+  assertSuccessfulAllowanceTransition
+    fixture originalMinterStateCid 1 25.0
+
+test_intent_multiple_minter_allowance_increments : Script ()
+test_intent_multiple_minter_allowance_increments = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "multiple-minter-allowance-increments"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  _ <- createMinterStateForFixture fixture 0.0
+  stateCid1 <- submitAllowanceIntent
+    fixture controllerKey.privateKey fixture.stateCid 0 10.0
+  assertCurrentAllowanceTransition fixture stateCid1 1 10.0
+  stateCid2 <- submitAllowanceIntent
+    fixture controllerKey.privateKey stateCid1 1 15.0
+  assertCurrentAllowanceTransition fixture stateCid2 2 25.0
+  stateCid3 <- submitAllowanceIntent
+    fixture controllerKey.privateKey stateCid2 2 5.0
+  assertCurrentAllowanceTransition fixture stateCid3 3 30.0
+
+test_intent_increment_minter_allowance_rejects_nonpositive_amounts : Script ()
+test_intent_increment_minter_allowance_rejects_nonpositive_amounts = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-nonpositive"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  mapA_ (\increment ->
+    submitAllowanceIntentMustFail
+      fixture
+      fixture.minterController
+      controllerKey.privateKey
+      fixture.stateCid
+      0
+      (IncrementMinterAllowanceArgs increment))
+    [0.0, (-1.0)]
+  assertFailedAllowanceTransition
+    fixture originalMinterStateCid fixture.minterController 0 80.0
+
+test_intent_increment_minter_allowance_rejects_unmapped_actor : Script ()
+test_intent_increment_minter_allowance_rejects_unmapped_actor = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-unmapped-actor"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitAllowanceIntentMustFail
+    fixture
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+    (IncrementMinterAllowanceArgs 25.0)
+  assertFailedAllowanceTransition
+    fixture originalMinterStateCid fixture.masterMinter 0 80.0
+
+test_intent_increment_minter_allowance_requires_enabled_minter : Script ()
+test_intent_increment_minter_allowance_requires_enabled_minter = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-not-enabled"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = False
+  submitAllowanceIntentMustFailWithMessage
+    "mapped minter is not enabled"
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (IncrementMinterAllowanceArgs 25.0)
+  assertNonce fixture.admin fixture.stateCid fixture.minterController 0
+  assertMinterStateMissing fixture
+
+test_intent_increment_minter_allowance_missing_emitter_rolls_back : Script ()
+test_intent_increment_minter_allowance_missing_emitter_rolls_back = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-missing-emitter"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with includeEmitter = False; minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitAllowanceIntentMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (IncrementMinterAllowanceArgs 25.0)
+  assertFailedAllowanceTransition
+    fixture originalMinterStateCid fixture.minterController 0 80.0
+
+test_intent_increment_minter_allowance_invalid_signature_rolls_back : Script ()
+test_intent_increment_minter_allowance_invalid_signature_rolls_back = script do
+  controllerKey <- secp256k1generatekeypair
+  wrongKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-invalid-signature"
+    controllerKey.publicKey
+    wrongKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitAllowanceIntentMustFail
+    fixture
+    fixture.minterController
+    wrongKey.privateKey
+    fixture.stateCid
+    0
+    (IncrementMinterAllowanceArgs 25.0)
+  assertFailedAllowanceTransition
+    fixture originalMinterStateCid fixture.minterController 0 80.0
+
+test_intent_increment_minter_allowance_invalid_nonce_rolls_back : Script ()
+test_intent_increment_minter_allowance_invalid_nonce_rolls_back = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-invalid-nonce"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitAllowanceIntentMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    1
+    (IncrementMinterAllowanceArgs 25.0)
+  assertFailedAllowanceTransition
+    fixture originalMinterStateCid fixture.minterController 0 80.0
+
+test_intent_increment_minter_allowance_child_failure_rolls_back : Script ()
+test_intent_increment_minter_allowance_child_failure_rolls_back = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-child-failure"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  let maximum = 9999999999999999999999999999.9999999999
+  originalMinterStateCid <- createMinterStateForFixture fixture maximum
+  submitAllowanceIntentMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (IncrementMinterAllowanceArgs 0.0000000001)
+  assertFailedAllowanceTransition
+    fixture originalMinterStateCid fixture.minterController 0 maximum
+
+test_intent_increment_minter_allowance_rejects_after_remove : Script ()
+test_intent_increment_minter_allowance_rejects_after_remove = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "increment-minter-allowance-after-remove"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  _ <- submitRemoveMinterTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+  None <- queryContractId fixture.admin originalMinterStateCid
+  Some (removedStateCid, removedState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  assertStateNonce removedState fixture.minterController 1
+  submitAllowanceIntentMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    removedStateCid
+    1
+    (IncrementMinterAllowanceArgs 25.0)
+  assertNonce fixture.admin removedStateCid fixture.minterController 1
+  assertMinterStateMissing fixture
+
+test_intent_remove_minter_archives_and_emits_event : Script ()
+test_intent_remove_minter_archives_and_emits_event = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-minter-existing"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  configuredStateCid <- submitConfigureMinter
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    80.0
+  Some (configuredMinterStateCid, configuredMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+  configuredMinterState.allowance === 80.0
+  tree <- submitRemoveMinterTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    configuredStateCid
+    1
+  assertMinterRemovedEvent tree fixture.minter fixture.minterController
+  None <- queryContractId fixture.admin configuredMinterStateCid
+  assertMinterStateMissing fixture
+  Some (_, removedState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  assertStateNonce removedState fixture.minterController 2
+  assertControllerBinding removedState fixture.minterController fixture.minter
+
+test_intent_remove_minter_can_be_reenabled : Script ()
+test_intent_remove_minter_can_be_reenabled = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-minter-reenable"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  configuredStateCid <- submitConfigureMinter
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    80.0
+  Some (configuredMinterStateCid, _) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+  _ <- submitRemoveMinterTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    configuredStateCid
+    1
+  None <- queryContractId fixture.admin configuredMinterStateCid
+  assertMinterStateMissing fixture
+  Some (removedStateCid, removedState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  assertStateNonce removedState fixture.minterController 2
+  assertControllerBinding removedState fixture.minterController fixture.minter
+  reenabledStateCid <- submitConfigureMinter
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    removedStateCid
+    2
+    125.0
+  Some reenabledState <- queryContractId fixture.admin reenabledStateCid
+  assertStateNonce reenabledState fixture.minterController 3
+  assertControllerBinding reenabledState fixture.minterController fixture.minter
+  Some (reenabledMinterStateCid, reenabledMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+  assertMsg "re-enable reused the archived minter state CID"
+    (reenabledMinterStateCid /= configuredMinterStateCid)
+  reenabledMinterState.allowance === 125.0
+
+test_intent_remove_minter_only_archives_mapped_minter_state : Script ()
+test_intent_remove_minter_only_archives_mapped_minter_state = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-minter-isolated"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  primaryStateCid <- submitConfigureMinter
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    80.0
+  secondaryStateCid <- submitConfigureMinter
+    fixture
+    fixture.otherController
+    controllerKey.privateKey
+    primaryStateCid
+    0
+    200.0
+  Some (otherMinterStateCid, otherMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.otherMinter)
+  otherMinterState.allowance === 200.0
+  _ <- submitRemoveMinterTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    secondaryStateCid
+    1
+  assertMinterStateMissing fixture
+  Some retainedOtherMinterState <-
+    queryContractId fixture.admin otherMinterStateCid
+  retainedOtherMinterState.allowance === 200.0
+  Some (currentOtherMinterStateCid, currentOtherMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.otherMinter)
+  currentOtherMinterStateCid === otherMinterStateCid
+  currentOtherMinterState.allowance === 200.0
+  Some (_, nextState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  assertStateNonce nextState fixture.minterController 2
+  assertStateNonce nextState fixture.otherController 1
+  assertControllerBinding nextState fixture.minterController fixture.minter
+  assertControllerBinding nextState fixture.otherController fixture.otherMinter
+
+test_intent_remove_minter_is_idempotent_when_state_missing : Script ()
+test_intent_remove_minter_is_idempotent_when_state_missing = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-minter-idempotent"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  firstTree <- submitRemoveMinterTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+  assertMsg "first AdminEvent_MinterRemoved was not exercised"
+    ("AdminEvent_MinterRemoved" `elem` treeExercisedChoices firstTree)
+  Some (nextStateCid, _) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  secondTree <- submitRemoveMinterTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    nextStateCid
+    1
+  assertMsg "second AdminEvent_MinterRemoved was not exercised"
+    ("AdminEvent_MinterRemoved" `elem` treeExercisedChoices secondTree)
+  Some (_, finalState) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  assertStateNonce finalState fixture.minterController 2
+  assertControllerBinding finalState fixture.minterController fixture.minter
+  assertMinterStateMissing fixture
+
+test_intent_remove_minter_rejects_non_controller : Script ()
+test_intent_remove_minter_rejects_non_controller = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-minter-non-controller"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitRemoveMinterMustFail
+    fixture
+    fixture.masterMinter
+    masterMinterKey.privateKey
+    fixture.stateCid
+    0
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.masterMinter
+    0
+  Some originalMinterState <-
+    queryContractId fixture.admin originalMinterStateCid
+  originalMinterState.allowance === 80.0
+
+test_intent_remove_minter_missing_emitter_rolls_back_archive : Script ()
+test_intent_remove_minter_missing_emitter_rolls_back_archive = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-minter-missing-emitter-existing"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with includeEmitter = False; minterEnabled = True
+  originalMinterStateCid <- createMinterStateForFixture fixture 80.0
+  submitRemoveMinterMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.minterController
+    0
+  Some originalMinterState <-
+    queryContractId fixture.admin originalMinterStateCid
+  originalMinterState.allowance === 80.0
+  Some (currentMinterStateCid, currentMinterState) <-
+    queryByKey @CircleStablecoinMinterState
+      fixture.admin
+      (usdcInstrumentId fixture.admin, fixture.minter)
+  currentMinterStateCid === originalMinterStateCid
+  currentMinterState.allowance === 80.0
+
+test_intent_remove_minter_missing_emitter_rolls_back_missing_state : Script ()
+test_intent_remove_minter_missing_emitter_rolls_back_missing_state = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  -- `minterEnabled` is pinned rather than defaulted: this test is about the
+  -- not-enabled branch, which skips the archive entirely.
+  fixture <- createMinterIntentFixture
+    "remove-minter-missing-emitter-absent"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with
+      includeEmitter = False
+      minterEnabled = False
+  submitRemoveMinterMustFail
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+  assertNonce
+    fixture.admin
+    fixture.stateCid
+    fixture.minterController
+    0
+  assertMinterStateMissing fixture
+
+-- | `removeMinter` does not check `paused`.
+-- Configures minter first to create a MinterState, then pauses, then removes.
+test_intent_remove_minter_succeeds_while_paused : Script ()
+test_intent_remove_minter_succeeds_while_paused = script do
+  ownerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  controllerKey <- secp256k1generatekeypair
+  fixture <- createOwnershipControllerIntentFixture
+    "remove-minter-paused" ownerKey.publicKey masterMinterKey.publicKey controllerKey.publicKey
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  configureSig <- signIntent
+    fixture.overlapAdmin fixture.overlapController controllerKey.privateKey 0 expiresAt
+    (ConfigureMinterArgs 100.0)
+  stateAfterConfigure <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer fixture.overlapStateCid
+    fixture.overlapController (ConfigureMinterArgs 100.0) expiresAt 0 [(0, configureSig)]
+  pauseSig <- signIntent
+    fixture.overlapAdmin fixture.overlapOwner ownerKey.privateKey 0 expiresAt PauseArgs
+  pausedStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer stateAfterConfigure
+    fixture.overlapOwner PauseArgs expiresAt 0 [(0, pauseSig)]
+  sig <- signIntent
+    fixture.overlapAdmin fixture.overlapController controllerKey.privateKey 1 expiresAt
+    RemoveMinterArgs
+  nextStateCid <- submitIntent
+    fixture.overlapAdmin fixture.overlapRelayer pausedStateCid
+    fixture.overlapController RemoveMinterArgs expiresAt 1 [(0, sig)]
+  Some nextState <- queryContractId fixture.overlapAdmin nextStateCid
+  nextState.paused === True
+  noMinterState <- queryByKey @CircleStablecoinMinterState
+    fixture.overlapAdmin (usdcInstrumentId fixture.overlapAdmin, fixture.overlapMinter)
+  noMinterState === None
+
+-- ============================================================================
+-- enabledMinters is the enablement record (CIR-1)
+-- ============================================================================
+
+-- | Configure adds the mapped minter to `enabledMinters`; Remove takes it out.
+-- The appliers branch on this set rather than on a key lookup, so it has to
+-- track the minter-state contract exactly.
+test_intent_minter_enablement_is_tracked_on_state : Script ()
+test_intent_minter_enablement_is_tracked_on_state = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "minter-enablement-tracked"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  _ <- submitAllowanceIntentTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    fixture.stateCid
+    0
+    (ConfigureMinterArgs 100.0)
+  Some (configuredCid, configured) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  configured.enabledMinters === Set.singleton fixture.minter
+
+  _ <- submitRemoveMinterTree
+    fixture
+    fixture.minterController
+    controllerKey.privateKey
+    configuredCid
+    1
+  Some (_, removed) <- queryByKey @CircleStablecoinState
+    fixture.admin
+    (usdcInstrumentId fixture.admin)
+  removed.enabledMinters === Set.empty
+  assertMinterStateMissing fixture
+
+-- | `enabledMinters` says enabled but no minter state exists. Every applier
+-- that acts on the minter state must abort rather than paper over the
+-- mismatch — Configure must not create a second contract under the key,
+-- Increment must not resolve an arbitrary one, Remove must not report a
+-- removal it did not perform.
+test_intent_minter_appliers_abort_when_enabled_state_missing : Script ()
+test_intent_minter_appliers_abort_when_enabled_state_missing = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "minter-enabled-state-missing"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  assertMinterStateMissing fixture
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+  mapA_
+    (\args -> do
+      signature <- signIntent
+        fixture.admin
+        fixture.minterController
+        controllerKey.privateKey
+        0
+        expiresAt
+        args
+      -- All three reach `fetchByKey`: configure and remove branch straight to
+      -- it, increment passes its membership assert first.
+      submitIntentMustFailWithMessage
+        "Could not find contract with given key"
+        fixture.admin
+        fixture.relayer
+        fixture.stateCid
+        fixture.minterController
+        args
+        expiresAt
+        0
+        [(0, signature)])
+    [ ConfigureMinterArgs 100.0
+    , IncrementMinterAllowanceArgs 25.0
+    , RemoveMinterArgs
+    ]
+
+-- | The production shape of the attack: the minter state exists and the
+-- relayer withholds it instead of disclosing it. Submitting with `readAs
+-- admin`, as the other intent helpers do, resolves the key from the admin's
+-- view and cannot reach this path.
+test_intent_remove_minter_rejects_withheld_minter_state : Script ()
+test_intent_remove_minter_rejects_withheld_minter_state = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "remove-minter-withheld-state"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig with minterEnabled = True
+  minterStateCid <- createMinterStateForFixture fixture 80.0
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = RemoveMinterArgs
+  signature <- signIntent
+    fixture.admin
+    fixture.minterController
+    controllerKey.privateKey
+    0
+    expiresAt
+    args
+  submitIntentWithoutMinterStateMustFailWithMessage
+    "Could not find contract with given key"
+    fixture
+    args
+    expiresAt
+    0
+    [(0, signature)]
+  Some minterState <- queryContractId fixture.admin minterStateCid
+  minterState.allowance === 80.0
+  assertMinterFixtureEnablement fixture True
+    "the withheld submission must leave the minter enabled"
+  assertNonce fixture.admin fixture.stateCid fixture.minterController 0
+
+-- | Configure must not plant a second contract under a key that already has
+-- one. LF 2.3 permits duplicates, so the create branch has to refuse rather
+-- than add to the minter's effective allowance.
+test_intent_configure_minter_rejects_existing_contract_when_disabled : Script ()
+test_intent_configure_minter_rejects_existing_contract_when_disabled = script do
+  controllerKey <- secp256k1generatekeypair
+  masterMinterKey <- secp256k1generatekeypair
+  fixture <- createMinterIntentFixture
+    "configure-minter-stray-contract"
+    controllerKey.publicKey
+    masterMinterKey.publicKey
+    defaultMinterIntentFixtureConfig
+  _ <- plantStrayMinterStateForFixture fixture 80.0
+  now <- getTime
+  let expiresAt = addRelTime now (seconds 60)
+      args = ConfigureMinterArgs 100.0
+  signature <- signIntent
+    fixture.admin
+    fixture.minterController
+    controllerKey.privateKey
+    0
+    expiresAt
+    args
+  submitIntentMustFailWithMessage
+    "minter state exists but minter is not enabled"
+    fixture.admin
+    fixture.relayer
+    fixture.stateCid
+    fixture.minterController
+    args
+    expiresAt
+    0
+    [(0, signature)]
