@@ -48,12 +48,16 @@ interface definition can never move that dependency to a new version. Keeping
 the declarations in a package of their own lets the implementation evolve
 while the interface's identity stays put.
 
+## Released DARs
+
+Upload the DARs in `dars/releases/<network>/` to your participant node. See
+[dars/releases/README.md](dars/releases/README.md) to verify them.
+
 ## Package ids
 
 A package id is a hash of the compiled package, so rebuilding this source
-reproduces the exact id a participant node vets. Released DARs are published
-here alongside the source they were built from; until they are, `make verify`
-reports `not released yet` for each package and checks everything else.
+reproduces the exact id a participant node vets. `make verify-release-ids`
+checks this against the released DARs.
 
 Package ids are sensitive to more than behaviour. Daml-LF records source line
 positions, so a change in the number of lines above a declaration re-hashes the
